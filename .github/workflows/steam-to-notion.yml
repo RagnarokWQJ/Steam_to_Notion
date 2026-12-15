@@ -6,16 +6,23 @@ on:
     - cron: "40 3 * * *"
       timezone: "Asia/Shanghai"
   workflow_dispatch:
+    inputs:
+      sync_date:
+        description: "Expected sync date in Beijing (YYYY-MM-DD). Leave blank for manual runs."
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: steam-to-notion-sync
+  # A disabled schedule must not replace a pending manual/Worker run.
+  group: ${{ github.event_name == 'schedule' && vars.DISABLE_GITHUB_SCHEDULE == 'true' && 'disabled-schedule' || 'steam-to-notion-sync' }}
   cancel-in-progress: false
 
 jobs:
   sync:
+    if: github.event_name != 'schedule' || vars.DISABLE_GITHUB_SCHEDULE != 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -33,6 +40,7 @@ jobs:
       - name: Run sync
         run: python main.py
         env:
+          SYNC_EXPECTED_DATE: ${{ inputs.sync_date }}
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
           STEAM_ID64: ${{ secrets.STEAM_ID64 }}
           NOTION_API_KEY: ${{ secrets.NOTION_API_KEY }}
