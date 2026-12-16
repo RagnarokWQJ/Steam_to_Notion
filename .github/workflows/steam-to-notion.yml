@@ -1,10 +1,6 @@
 name: Steam to Notion Sync
 
 on:
-  schedule:
-    # Run daily at 03:40 Beijing time.
-    - cron: "40 3 * * *"
-      timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
       sync_date:
@@ -16,13 +12,11 @@ permissions:
   contents: read
 
 concurrency:
-  # A disabled schedule must not replace a pending manual/Worker run.
-  group: ${{ github.event_name == 'schedule' && vars.DISABLE_GITHUB_SCHEDULE == 'true' && 'disabled-schedule' || 'steam-to-notion-sync' }}
+  group: steam-to-notion-sync
   cancel-in-progress: false
 
 jobs:
   sync:
-    if: github.event_name != 'schedule' || vars.DISABLE_GITHUB_SCHEDULE != 'true'
     runs-on: ubuntu-latest
 
     steps:

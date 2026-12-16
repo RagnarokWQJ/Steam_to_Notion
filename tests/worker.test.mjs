@@ -36,13 +36,11 @@ function fixture(t, opts = {}) {
             posts.push(JSON.parse(init.body));
             if (opts.lost) throw new Error("lost");
             if (opts.rejected) return Response.json({}, { status: 403 });
-            return Response.json({ workflow_run_id: 41 + posts.length });
+            return Response.json({ workflow_run_id: posts.length === 1 ? 42 : 50 });
         }
         if (url.endsWith("/actions/runs/42")) return Response.json(run);
         if (url.includes("/runs?")) {
-            const recent = [{ ...run, id: opts.newer ? 43 : 42 }];
-            if (opts.olderRunning) recent.push({ ...run, id: 41, status: "in_progress" });
-            return Response.json({ workflow_runs: recent });
+            return Response.json({ workflow_runs: opts.recent ?? [run] });
         }
         if (url.includes("api.notion.com")) {
             const filter = JSON.parse(init.body).filter.and;
@@ -74,14 +72,32 @@ function fixture(t, opts = {}) {
     return { messages, posts, waits, calls, details };
 }
 
-const failure = { conclusion: "failure" };
+const failure = { id: 42, event: "workflow_dispatch", status: "completed", conclusion: "failure", run_attempt: 1 };
+const skippedSchedule = { ...failure, id: 43, event: "schedule", conclusion: "skipped" };
+const active = { ...failure, id: 41, status: "in_progress", conclusion: null };
 const cases = [
     ["daily", {}, 1, /同步成功/],
     ["daily and later repeat", { rows: [row("Success", "SameDayRepeat"), row()] }, 1, /同步成功/],
     ["failed before plan", { rows: [], run: failure }, 2, /受理补跑/],
     ["interrupted", { rows: [row("Running")], run: failure }, 2, /受理补跑/],
-    ["retry in progress", { rows: [row("Running")], run: failure, newer: true }, 1, /其他运行/],
-    ["older active run", { rows: [], run: failure, olderRunning: true }, 1, /其他运行/],
+    ["newer dispatch", { rows: [row("Running")], run: failure, recent: [{ ...failure, id: 43 }, failure] }, 1, /其他运行/],
+    ["older active run", { rows: [], run: failure, recent: [failure, active] }, 1, /其他运行/],
+    ["skipped schedule after failure", { rows: [], run: failure, recent: [skippedSchedule, failure] }, 2, /受理补跑/],
+    ["multiple skipped schedules after interruption", { rows: [row("Running")], run: failure,
+        recent: [{ ...skippedSchedule, id: 44 }, skippedSchedule, failure] }, 2, /受理补跑/],
+    ["older active run behind skip", { rows: [], run: failure, recent: [skippedSchedule, failure, active] }, 1, /其他运行/],
+    ["successful schedule behind skip", { rows: [], run: failure,
+        recent: [{ ...skippedSchedule, id: 44 }, { ...skippedSchedule, conclusion: "success" }, failure] }, 1, /其他运行/],
+    ["queued schedule", { rows: [], run: failure,
+        recent: [{ ...skippedSchedule, status: "queued", conclusion: null }, failure] }, 1, /其他运行/],
+    ["cancelled schedule", { rows: [], run: failure,
+        recent: [{ ...skippedSchedule, conclusion: "cancelled" }, failure] }, 1, /其他运行/],
+    ["skipped manual dispatch", { rows: [], run: failure,
+        recent: [{ ...skippedSchedule, event: "workflow_dispatch" }, failure] }, 1, /其他运行/],
+    ["newer attempt behind skip", { rows: [], run: failure,
+        recent: [skippedSchedule, { ...failure, run_attempt: 2 }] }, 1, /其他运行/],
+    ["only skipped schedules in recent runs", { rows: [], run: failure,
+        recent: Array.from({ length: 5 }, (_, i) => ({ ...skippedSchedule, id: 47 - i })) }, 1, /未补跑/],
     ["queued", { rows: [], run: { status: "queued" } }, 1, /排队/],
     ["in progress", { rows: [], run: { status: "in_progress" } }, 1, /运行/],
     ["success without log", { rows: [] }, 1, /未确认/],
@@ -104,7 +120,7 @@ for (const [name, opts, count, pattern] of cases) {
         assert.equal(ctx.posts.length, count);
         assert.equal(ctx.messages.length, 1);
         assert.match(ctx.messages[0], pattern);
-        if (count === 2) assert.match(ctx.details[0], /actions\/runs\/43/);
+        if (count === 2) assert.match(ctx.details[0], /actions\/runs\/50/);
         assert.deepEqual(ctx.waits, [600000]);
     });
 }

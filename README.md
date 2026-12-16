@@ -1,11 +1,32 @@
-# Steam到Notion同步工具
+# Steam → Notion 游戏时长记录
 
-欢迎使用我制作的统计工具。
-代码完全由Codex生成，如果有问题，可以发ISSUE，最好能由Github Actions运行记录！
+每天自动把 Steam 游戏库、游玩时长和成就更新到自己的 Notion。可以按天看明细，按月、按年看各款游戏的时长和总计。早上打开微信，就能知道同步结果和新增了几条记录。
+
+**[第一次使用？从这里开始部署 →](cloudflare/README.md#第一次部署)**
+
+只需要电脑浏览器、邮箱、自己的 Steam 账号和微信。GitHub、Notion、Cloudflare、Server酱都可以跟着步骤注册。无需安装编程软件、使用命令行或让电脑整夜开机。**当前版本需要在 Notion [手动建表](NOTION.md)**，这一步最花时间，指南列出了每一列的名称、类型和关联目标。
+
+| 你现在想做什么 | 从这里开始 |
+| --- | --- |
+| 第一次使用，还没有自己的仓库 | [注册 GitHub，点 Fork 创建自己的副本](cloudflare/README.md#创建并配置自己的-fork) |
+| 已经有副本，准备 Notion | [手动建表和授权](NOTION.md) → [首次手动同步](cloudflare/README.md#首次手动同步) |
+| 已能手动同步，想每天自动运行并收微信 | [创建 Cloudflare Worker](cloudflare/README.md#登录-cloudflare) → [配置日报](cloudflare/README.md#启用微信日报与自动补跑) → [定时与验收](cloudflare/README.md#设置或修改自己的触发时间) |
+| 已经用了一段时间，想跟上新版 | [老用户升级和切换定时来源](#升级与部署) |
+| 微信没来、收到异常消息或想手动补跑 | [排查配置和通知](cloudflare/README.md#常见问题与维护) · [安全补跑与中断恢复](RECOVERY.md#出错后怎么处理) |
+| 只想用 GitHub 原生定时 | [备用方案](github-schedule/README.md)，需要手动切换，没有微信日报 |
+
+> **旧 Fork 升级前请注意**　新版取消了 GitHub 自带的每日定时和每周保活。只依赖旧定时的用户合并新版后会停止自动同步。**请让 Steam to Notion Sync 工作流保持启用**，Cloudflare 和手动同步都通过它运行。
+
+## 开始前先了解
+
+- **默认分工**　Cloudflare 每天发起一次请求，GitHub Actions 运行同步程序并写入 Notion。Worker 默认等待 10 分钟再核对结果，符合条件时申请一次补跑，最后通过 Server酱 Turbo 向微信推送一条消息。收到「已受理补跑」后请自行查看结果。定时器和通知在同一个 Worker 中，没收到消息也应检查。
+- **第一次同步只建立起点**　先导入游戏和累计时长，以前每天玩了多久无法从总时长倒推。等下一天有新增分钟，才会生成每日明细和相应的月年时长统计。微信的「新增」指时长记录条数。
+- **选一个平时不玩游戏的时间**　项目统一用北京时间。每天首次采样的新增分钟记到前一天，适合设在睡觉期间。具体时间由你设置。详见[日期与时长规则](#同步规则)。
+- **隐私**　Fork 会复制仓库代码和[提交历史](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template)，每个人仍需配置自己的空表和[仓库密钥](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)。公开仓库的 [Actions 运行日志](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs)可能显示游戏名、编号或统计信息。Worker 公开状态页显示仓库和运行摘要。Notion 更新记录正文含游戏明细，明文和压缩计划都未加密。请先确认可接受这些可见范围，密钥只保存在自己的 GitHub Secrets 和 Cloudflare 密钥中。
 
 ## 游戏库规模与容量限制
 
-> **大游戏库请在部署前看这里。** 同步计划必须放进一次 [Notion 创建页面请求](https://developers.notion.com/reference/request-limits)，程序上限为 **500 KB（500,000 字节）**。初始化通常要保存整个游戏库。本次离线模拟中，3,000 款可用明文，5,000 和 6,000 款可自动压缩，8,000 款压缩后仍超限。**目前不支持分批初始化。**
+> **大游戏库请在部署前看这里。** 同步计划必须放进一次 [Notion 创建页面请求](https://developers.notion.com/reference/request-limits)，程序上限为 **500 KB（500,000 字节）**。初始化通常要保存整个游戏库。项目离线模拟中，3,000 款可用明文，5,000 和 6,000 款可自动压缩，8,000 款压缩后仍超限。**目前不支持分批初始化。**
 
 默认可以在 Notion「更新记录」页面正文直接查看日期、游戏名、时长和成就。明文超限时程序自动压缩，无需设置。压缩后仍超限时，程序在创建本次计划和修改游戏数据之前停止，在 Actions 日志中报告原因和请求大小。
 
@@ -22,278 +43,141 @@
 
 **没有固定的游戏数量上限。** 名称长度和语言、图片网址、成就信息及压缩率都会影响容量。另一组 3,000 款多语言游戏含带参数的封面网址，明文约 769.2 KB，需要压缩到 345.2 KB 才能保存。表中结果仅供估算，实际以日志为准。
 
-**日常更新只保存发生变化的游戏和必要的恢复信息。** 本次模拟中，更新 100 款已有游戏的时长只需 18.2 KB。初始化成功后，即使游戏库继续扩大，只要单次变动能装进一个请求，就能继续同步。详见[测量方法和完整结果](RECOVERY.md#容量实测)。
+**日常更新只保存发生变化的游戏和必要的恢复信息。** 日常模拟中，更新 100 款已有游戏的时长只需 18.2 KB。初始化成功后，即使游戏库继续扩大，只要单次变动能装进一个请求，就能继续同步。详见[测量方法和完整结果](RECOVERY.md#容量实测)。
 
 ## 升级与部署
 
-**已有 Fork 升级**　先等正在执行的旧任务结束，再在自己仓库点击 **Sync fork → Update branch**。原有 GitHub Secrets、Notion 表和定时任务可以继续使用。请同步整个仓库，`main.py` 需要同目录的 `sync_plan.py` 和 `notion_tools.py`。本次没有新增 Python 依赖或必填数据库列。
+已有 Fork 只更新自己的仓库和需要升级的 Worker。**保留现有 Notion 表、数据源 ID、仓库密钥和全部更新记录，跳过手动建表和初始化。** 先等本轮同步、检查和可能的补跑结束。如果还有 `Running`，先[恢复原计划](RECOVERY.md#出错后怎么处理)。
 
-需要自选触发时间或微信日报，请看 [Cloudflare 部署指南](cloudflare/README.md)。旧 Worker 仍可仅触发同步，启用检查、补跑和推送需在 Cloudflare 单独更新 Worker。设计和故障处理见[中断恢复设计](RECOVERY.md)。
-
-## 描述
-
-+ 该项目通过Steam API获取指定用户的游戏数据，并导入到notion数据库中供页面展示。
-+ 可以同步游戏列表、时长、成就信息，每天固定时间运行以统计详细的每日游戏时长。
-+ 附带一些手动填写的项目，非英文名字段和非函数类型的自动都可以手动编辑。
-+ 支持统计功能，能自动统计月度/年度的单游戏时长和总时长。
-+ 如果用户提供入库时间、通关时间等信息，还可以统计月度/年度周期中新增/玩过/通关/全成就的信息。
-+ 自动同步steam最近游戏列表。
-+ 支持手动启动更新，但是成就信息和时长信息只能每天同步。
-+ 支持不定期更新，中断一段时间后可以继续统计，但是如果跨月/年不保证月度/年度统计信息逻辑正确。
-+ 时长记录的日期为首次每日快照的北京时间日期减一天。例如 1 月 1 日清晨采集到的新增时长会记到 12 月 31 日。
-
-## 功能
-
-- 从Steam Web API抓取指定用户拥有的游戏，并用最近游玩游戏补充家庭共享游戏。
-- 从Notion游戏总表读取历史游戏数据。
-- 按`AppID`新增或更新Notion游戏总表。
-- 每日首次同步时，按游戏将累计分钟和相对上次的正增量写入时长记录表。
-- 非重复统计日查询Steam成就，并同步总成就数和已完成成就数。
-- 为游戏总表写入Steam封面URL和图标URL，并把Notion页面cover和icon设置为对应图片。
-- 使用Notion更新记录表判断同日重复运行，不依赖GitHub Actions cache。
-- 保留 Steam 本次未返回的游戏及其历史记录，清理过期的近期游玩标记。
-- 每日更新先保存计划，意外中断后续跑原计划。关键读写失败时退出码非零，GitHub Actions 会显示失败。
-
-## 环境变量
-
-必须在GitHub Actions Secrets中配置：
-
-- `STEAM_API_KEY`
-- `STEAM_ID64`
-- `NOTION_API_KEY`
-- `NOTION_GAME_DATA_SOURCE_ID`
-- `NOTION_PLAYTIME_DATA_SOURCE_ID`
-- `NOTION_SYNC_LOG_DATA_SOURCE_ID`
-
-可选：
-
-- `NOTION_PERIOD_DATA_SOURCE_ID`，月度/年度统计表data source id；未配置时会跳过周期统计，但不影响基础时长记录写入。
-- `NOTION_SUMMARY_DATA_SOURCE_ID`，月度/年度总结表data source id；未配置时会跳过总结关联，但不影响基础时长记录写入。
-- `NOTION_VERSION`，默认值为`2025-09-03`。
-- `STEAM_ACHIEVEMENT_MAX_WORKERS`，默认值为`5`，表示成就查询并发线程数。
-- `STEAM_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS`，默认值为`0.2`，表示所有成就请求共享同一个启动间隔，默认最多每秒5个请求。
-
-程序从环境变量读取配置，不读取 `.env`。
-
-## Notion字段要求
-
-游戏总表需要这些字段：
-
-| 字段名 | 类型 |
-| --- | --- |
-| `Name` | title |
-| `AppID` | number |
-| `TotalPlaytimeMinutes` | number |
-| `StoreUrl` | url |
-| `HeaderImageUrl` | url |
-| `IconImageUrl` | url |
-| `UnrecordPlaytimeMinutes` | number |
-| `RecentPlayed` | number，`1`表示本次`GetRecentlyPlayedGames`包含该游戏，否则为`0` |
-| `RecentPlayedTimeMinutes` | number，本次`GetRecentlyPlayedGames`返回的`playtime_2weeks`分钟数；没有近期时长时为空 |
-| `TotalAchievement` | number |
-| `AchievedAchievement` | number |
-| `MonthSummaryRelation` | relation，关联到月度/年度总结表的月度条目 |
-| `YearSummaryRelation` | relation，关联到月度/年度总结表的年度条目 |
-| `PlayedYear` | multi_select，格式为`YYYY` |
-| `PlayedMonth` | multi_select，格式为`YYYY-MM` |
-| `BuyYear` | formula，购买年份，输出数字`YYYY` |
-| `BuyMonth` | formula，购买年月，输出数字`YYYYMM`或文本`YYYY-MM` |
-| `CompleteYear` | formula，通关年份，输出数字`YYYY` |
-| `CompleteMonth` | formula，通关年月，输出数字`YYYYMM`或文本`YYYY-MM` |
-| `FullAchievementYear` | formula，全成就年份，输出数字`YYYY` |
-| `FullAchievementMonth` | formula，全成就年月，输出数字`YYYYMM`或文本`YYYY-MM` |
-
-时长记录表需要这些字段：
-
-| 字段名 | 类型 |
-| --- | --- |
-| `Name` | title |
-| `AppID` | number |
-| `Date` | date |
-| `TotalPlaytimeMinutes` | number |
-| `DeltaMinutes` | number |
-| `GameLogRelation` | relation，关联到游戏总表 |
-| `PeriodRelation` | relation，关联到月度/年度统计表 |
-
-月度/年度统计表需要这些字段：
-
-| 字段名 | 类型 |
-| --- | --- |
-| `Name` | title |
-| `PeriodID` | rich_text |
-| `Period` | select，例如`2026`或`2026-06` |
-| `Type` | select，选项为`Year`或`Month` |
-| `Year` | select，例如`2026` |
-| `Month` | select，选项为`1`到`12`，年度记录为空 |
-| `AppID` | number |
-| `PlayTimeMinutes` | number |
-| `GameLogRelation` | relation，关联到游戏总表 |
-| `SummaryRelation` | relation，关联到月度/年度总结表 |
-
-月度/年度总结表需要这些字段：
-
-| 字段名 | 类型 |
-| --- | --- |
-| `Period` | title，例如`2026`或`2026-06` |
-| `Type` | select，选项为`Year`或`Month` |
-| `NewGameNum` | number |
-| `CompleteGameNum` | number |
-| `FullAchievementGameNum` | number |
-| `PlayedGameNum` | number |
-| `TotalPlayTimeMinutes` | number |
-
-更新记录表需要这些字段：
-
-| 字段名 | 类型 |
-| --- | --- |
-| `Index` | title，数字文本，数字越大表示记录越新 |
-| `DateTime` | date，完整日期时间，程序写入带`+08:00`偏移的北京时间 |
-| `Mode` | select，选项为`Initial`、`Daily`、`SameDayRepeat` |
-| `Status` | select，执行中为 `Running`，完成为 `Success`，兼容旧版 `CompletedWithErrors` |
-| `SteamGameNum` | number |
-| `NotionGameNum` | number |
-| `CreatedGameNum` | number |
-| `UpdatedGameNum` | number |
-| `UnchangedGameNum` | number |
-| `CreatedPlaytimeRecordNum` | number |
-| `SkippedExtraNotionGameNum` | number |
-| `ErrorNum` | number |
+1. 在自己的 GitHub 仓库进入 **Code（代码）→ main → Sync fork（同步 Fork）→ Update branch（更新分支）**。确认合并的是完整新版。出现冲突时先保留原修改，见[同步上游更新](cloudflare/README.md#同步上游更新)。
+2. 打开 **Actions → Steam to Notion Sync**，确保工作流已启用。默认的[工作流文件](.github/workflows/steam-to-notion.yml)仅保留 `workflow_dispatch`，允许网页和 Worker 调用。不必配置保活。旧变量 `DISABLE_GITHUB_SCHEDULE` 对新版无效。
+3. 已经在用 Cloudflare 的用户，若 `worker.js` 有更新，按[替换并部署](cloudflare/README.md#替换示例代码并发布)更新**原来的**生产 Worker，保留变量和单条 Cron。同步 Fork 不会同步 Cloudflare 上线版本。只停 GitHub 原生定时时无需为此重新创建 Worker。
+4. 如果以前只依赖 GitHub 定时，选择[接入 Cloudflare 和微信](cloudflare/README.md#登录-cloudflare)或[手动启用备用定时](github-schedule/README.md)。保持一个定时来源，下一次运行后按[验收清单](cloudflare/README.md#确认第一次自动同步)确认。
 
 ## 同步规则
 
-- 使用`AppID`作为唯一键。
-- 每次同步会同时查询`GetOwnedGames`和`GetRecentlyPlayedGames`。
-- `GetOwnedGames`结果优先，`GetRecentlyPlayedGames`只补充前者没有的`AppID`。
-- 家庭共享游戏只有最近玩过时才可能通过`GetRecentlyPlayedGames`进入同步列表。
-- 每次同步会按本次`GetRecentlyPlayedGames`结果全库同步`RecentPlayed`和`RecentPlayedTimeMinutes`；包含的游戏`RecentPlayed`目标值为`1`，近期时长取`playtime_2weeks`，其他游戏`RecentPlayed`目标值为`0`且近期时长为空；如果两个字段当前值都已经等于目标值会跳过写入，如果该接口失败则全部按未近期游玩处理。
-- Steam有、Notion没有：新增游戏总表记录。
-- 如果Notion游戏总表已有`HeaderImageUrl`，程序不会处理该字段。
-- 如果`HeaderImageUrl`为空，程序会请求`https://store.steampowered.com/api/appdetails?appids={appid}&cc=us`，读取`{appid}.data.header_image`写入该字段。
-- 如果`appdetails`请求失败或没有返回`header_image`，程序会尝试回退到`https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg`。
-- 回退URL只有在能成功返回图片内容时才会写入`HeaderImageUrl`，否则保持为空。
-- 每个游戏的`IconImageUrl`由Steam返回的`img_icon_url`拼接为`http://media.steampowered.com/steamcommunity/public/images/apps/{appid}/{img_icon_url}.jpg`。
-- Notion页面cover使用同一个封面URL，画廊视图可以选择页面封面作为卡片封面。
-- Notion页面icon使用同一个图标URL，画廊视图可以显示页面图标。
-- 使用北京时间。每天最多一份 `Daily` 计划，日期取本次快照的前一天。当天后续的 `SameDayRepeat` 不再记时。中断恢复沿用原计划的日期和累计值。
-- 只有完整查询成功且整个更新记录表确实为空时才进入 `Initial`。初始化更新总时长、成就和 `UnrecordPlaytimeMinutes`，不创建每日时长记录。
-- 每日首次更新会同步总时长和成就字段。新发现的游戏总时长大于 0 且不超过 480 分钟时，写入一条时长记录，`DeltaMinutes = TotalPlaytimeMinutes`。
-- 新增游戏总时长为0时，只写入游戏总表，不写时长记录，也不更新周期统计和游玩年月分组。
-- 只有在 `Daily` 首次发现且累计超过 480 分钟时，才将这款游戏的累计值记入 `UnrecordPlaytimeMinutes`，不写时长明细。已有游戏的新增时长不受这个门槛影响。
-- 新写入的时长记录会在`GameLogRelation`字段中关联到相同`AppID`的游戏总表页面。
-- 正常写入时长记录时，会同步年度和月度统计表，并在时长记录的`PeriodRelation`字段中关联对应的两条统计记录。
-- 年度统计`PeriodID`格式为`YYYY_AppID`，月度统计`PeriodID`格式为`YYYY-MM_AppID`。
-- 正常写入时长记录时，会确保对应的月度/年度总结条目存在；周期统计条目会写入`SummaryRelation`。
-- 游戏总表会追加对应的`MonthSummaryRelation`、`YearSummaryRelation`、`PlayedYear`和`PlayedMonth`，用于Notion分组和筛选。
-- 写入每日明细后，从明细重算该游戏受影响的月份和年份。每次同步结束前再重算月度/年度总结表的 `NewGameNum`、`CompleteGameNum`、`FullAchievementGameNum`、`PlayedGameNum` 和 `TotalPlayTimeMinutes`。未配置周期统计表时保留总结中已有的游玩数量和总分钟数。
-- 总结数字中，购买、通关、全成就数量来自游戏总表的`BuyYear`/`BuyMonth`、`CompleteYear`/`CompleteMonth`、`FullAchievementYear`/`FullAchievementMonth`；游玩数量来自月度/年度统计表中相同`Period + Type`的条目数；总游玩时长来自这些条目的`PlayTimeMinutes`总和。
-- 同日再次运行时只刷新游戏资料、图片和近期游玩信息，并重算总结。保留原累计时长及成就基准，当天后续新增的分钟留到下一次每日快照再计算。
-- `Initial` 和 `Daily` 先写更新记录，成功后修改同一页的状态。同日重复运行成功后另记一条 `SameDayRepeat`。
-- 成就接口成功且包含`achievements`时，统计总成就数和已完成成就数。
-- 成就接口成功但没有`achievements`时，写入`0 / 0`。
-- 成就接口失败或返回结构异常时，不覆盖Notion旧成就字段，只输出日志。
-- 非重复运行遇到 Steam 累计时长回退会停止并报告 AppID，避免降低基准后再次计算旧时长。
-- Notion 有但 Steam 两个接口都没有的游戏会保留，按本次最近游玩列表清理近期标记，不删除历史时长。
+### 哪一天记多少分钟
 
-## 跨GitHub Actions运行状态
+| 「更新记录」中的模式 | 什么时候出现 | 会看到什么 |
+| --- | --- | --- |
+| `Initial` 初始化 | 成功读完「更新记录」且整表为空 | 建立累计分钟和成就基准。已有总时长进入 `UnrecordPlaytimeMinutes`，不生成历史每日记录 |
+| `Daily` 每日同步 | 初始化后，北京时间进入新的一天 | 以 Steam 累计时长减上一次基准，正增量按游戏写入前一天 |
+| `SameDayRepeat` 同日刷新 | 同一天已经完成初始化或每日同步 | 刷新游戏资料、图片和近期游玩，重算总结。累计分钟和成就基准保持不变，当天新增留待下一天 |
 
-每次启动先读取更新记录。最新记录为 `Running` 时先验证计划并完成旧任务，之后再按当前北京时间判断是否需要新计划。失败时检查 Actions 日志和未完成的记录，修正原因后使用 **Run workflow**。请勿手动删除或改写待恢复的更新记录。
+例如周二清晨某款游戏的累计分钟从 480 变成 600，周一记 120 分钟。周二下午又玩了 30 分钟，手动刷新不会重复记周一。若之后没有再玩，周三清晨会给周二记 30 分钟。
 
-**手动调整历史时长前，请确认本次计划已经 `Success`。** 存在 `Running` 计划时，保留正文、游戏累计分钟、每日明细、日期和关联。明文和压缩计划都有完整性校验，都未加密，请留意更新记录表的共享权限。
+- 如果首次快照拖到白天，当天上午玩的分钟可能被算到昨天。整天没采到数据时，多日差额会合在下次快照的前一天。月末和年末也按此规则归属。
+- `Daily` 首次发现游戏，累计 0 分钟只建档，1～480 分钟计入时长，超过 480 分钟按历史未记录时长处理。这个门槛只针对刚发现的游戏，避免把家庭库里的旧时长全部算到一天。已有游戏一天多玩 8 小时也会正常记录。
+- 新游戏在 `SameDayRepeat` 中首次出现时只建基础页，下次按已有游戏计算。每日同步发现 Steam 累计分钟回退时会停止并报告，避免以后重复计算。
 
-默认无需增加 Notion 属性。更新记录的 `Status` 沿用 select，集成有父数据源写权限时会自动加入 [Running 选项](https://developers.notion.com/reference/page-property-values#select)。若写入选项被拒绝，可手动在原列补上同名选项。每日记录通过已有的 `AppID` 和 `Date` 核对。
+### 在哪里查看结果
 
-详见[设计原则、恢复步骤与离线验证](RECOVERY.md)。
+| Notion 表 | 用法 |
+| --- | --- |
+| 游戏总表 | 按 `AppID` 区分游戏。可看累计分钟、成就、近期活动和商店链接。可另外加评分、笔记和[画廊视图](NOTION.md#可选的显示设置) |
+| 时长记录 | 按 `Date` 筛选某天，对 `DeltaMinutes` 求和。`TotalPlaytimeMinutes` 是当时的累计值，不能跨天相加 |
+| 更新记录 | 按 `DateTime` 倒序查看。`Success` 且 `ErrorNum` 为 0 表示本次完成。`Running` 时先查 GitHub 任务状态 |
+| 月度年度统计 | 每款游戏按月和年各汇总。`PeriodID` 为 `YYYY-MM_AppID` 或 `YYYY_AppID` |
+| 月度年度总结 | 按月和年看全部游戏的游玩数量与总分钟。入库、通关和全成就数量还需[手动填日期并建立公式](NOTION.md#可选的日期统计) |
 
-## Notion维护工具
+想修改历史时长，先确认计划已成功结束并备份。`Running` 期间请保留更新记录正文、累计分钟、每日明细、日期和关联。程序会在下次启动时先恢复未完成计划，再读取本次 Steam 数据。见[中断恢复原理和处理步骤](RECOVERY.md)。
 
-修复已有时长记录的`GameLogRelation`字段：
+<details>
+<summary>更多同步细节 · 家庭共享、近期游玩、成就、图片和月年关联</summary>
 
-```bash
-python notion_tools.py repair-relations ^
-  --game-data-source-id <游戏总表data_source_id> ^
-  --playtime-data-source-id <时长记录表data_source_id>
-```
+- 程序合并 Steam 的 `GetOwnedGames` 和 `GetRecentlyPlayedGames`，相同 AppID 优先采用前者。家庭共享游戏只有近期玩过且接口返回时才可能出现。仅存在于 Notion 的游戏和历史明细都会保留。
+- `RecentPlayed` 和 `RecentPlayedTimeMinutes` 取自近期列表和 `playtime_2weeks`。未出现的游戏标为 0 并清空近期分钟。近期接口失败时也会按列表为空处理。两个接口都失败则停止。
+- 成就接口成功且有 `achievements` 时统计总数和完成数。成功但没有该项时记为 0/0。接口失败或结构异常时保留旧值并记日志。
+- 已有 `HeaderImageUrl` 时保留。缺失时从 Steam 商店 `appdetails` 读取 `header_image`，取不到时尝试标准封面地址并检查图片。`IconImageUrl` 根据 Steam 图标哈希生成。页面封面和图标使用对应的图片。
+- 启用月年统计后，时长记录通过 `GameLogRelation` 关联游戏、通过 `PeriodRelation` 关联月和年。程序从明细重算受影响的统计。启用总结后，统计通过 `SummaryRelation` 关联总结，并为游戏追加月年总结关联和 `PlayedMonth`、`PlayedYear` 标签。
+- 总结里的游玩数和总分钟来自同一周期的统计条目数与 `PlayTimeMinutes` 之和，入库、通关、全成就数来自游戏总表对应的年月公式。仅配置总结、未配置统计时保留总结中已有的游玩数和总分钟。
 
-将指定模板应用到指定data source下的所有页面：
+</details>
 
-```bash
-python notion_tools.py apply-template ^
-  --data-source-id <目标data_source_id> ^
-  --template-id <模板id>
-```
+## 环境变量
 
-如果需要先清空页面内容再应用模板，可以显式追加`--erase-content`。这个选项会删除页面现有内容，使用前需要确认。
+浏览器部署按[GitHub 仓库密钥清单](cloudflare/README.md#核对-github-的密钥清单)和 [Worker 生产配置](cloudflare/README.md#配置生产环境变量)填写。**两处共用同一个更新记录数据源 ID，使用不同的 Notion 令牌。** 读写令牌放 GitHub，日报只读令牌放 Cloudflare。
 
-从CSV同步游戏总表的`入库日期`字段：
+<details>
+<summary>开发者参考 · 本地运行和环境变量</summary>
 
-```bash
-python notion_tools.py sync-entry-dates ^
-  --data-source-id <游戏总表data_source_id> ^
-  --csv-file-path <csv文件路径>
-```
+[同步主程序](main.py)直接读取运行环境，不加载 `.env`。本地运行需自行设置环境变量，GitHub 的仓库密钥不会下载到电脑。
 
-CSV默认需要`游戏名`和`入库日期`两列。游戏名会先删除括号及括号中的内容，再与Notion游戏总表的`Name`字段按同样规则完全匹配。入库日期支持`YYYY 年 M 月 D 日`和`D Mon YYYY`两种格式，例如`2026 年 6 月 1 日`或`29 May 2026`。如果CSV列名不同，可以追加`--game-name-column`和`--entry-date-column`覆盖。
+| 环境变量 | 用途 |
+| --- | --- |
+| `STEAM_API_KEY`、`STEAM_ID64` | Steam Web API 密钥和账号编号 |
+| `NOTION_API_KEY` | 可读取、新建和更新相关页面的 Notion 连接令牌 |
+| `NOTION_GAME_DATA_SOURCE_ID`、`NOTION_PLAYTIME_DATA_SOURCE_ID`、`NOTION_SYNC_LOG_DATA_SOURCE_ID` | 游戏总表、时长记录和更新记录的三个数据源 |
+| `NOTION_PERIOD_DATA_SOURCE_ID`、`NOTION_SUMMARY_DATA_SOURCE_ID` | 可选的统计和总结数据源，建议同时配置 |
+| `NOTION_VERSION` | 默认 `2025-09-03` |
+| `STEAM_ACHIEVEMENT_MAX_WORKERS`、`STEAM_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS` | 成就查询并发默认 5，所有请求共用的启动间隔默认 0.2 秒 |
+| `SYNC_EXPECTED_DATE` | 工作流传入的预期北京时间日期。常规手动运行留空，不能用来补指定历史日期 |
 
-从游戏时长记录表全量重建派生统计数据：
+仓库工作流使用 Python 3.11，Notion 版本和两项成就配置在工作流中直接给定。在本地从仓库根目录执行以下命令会**真实写入**所配置的 Notion，请先确认没有其他同步在运行。只做离线测试请看[本地验证](RECOVERY.md#本地验证)。
 
-```bash
-python notion_tools.py rebuild-derived-stats ^
-  --game-data-source-id <游戏总表data_source_id> ^
-  --playtime-data-source-id <时长记录表data_source_id> ^
-  --period-data-source-id <月度年度统计表data_source_id> ^
-  --summary-data-source-id <月度年度总结表data_source_id> ^
-  --dry-run
-```
-
-确认`--dry-run`输出后，去掉`--dry-run`即可实际写入。重建会按时长记录表中的`Date`和`DeltaMinutes`重新生成月度/年度统计、修复时长记录的`GameLogRelation`和`PeriodRelation`、覆盖游戏总表的`PlayedYear`、`PlayedMonth`、`YearSummaryRelation`、`MonthSummaryRelation`，并重算月度年度总结数字。多余的月度年度统计页默认归档；如果只想报告不归档，可以追加`--keep-extra-period-stats`。
-
-工具默认从`NOTION_API_KEY`读取密钥，也可以用`--notion-api-key`覆盖；`NOTION_VERSION`默认值与主程序一致。
-
-## 本地运行
-
-```bash
-pip install -r requirements.txt
+```sh
+python -m pip install -r requirements.txt
 python main.py
 ```
 
-如果没有配置必填环境变量，程序会输出缺失项并以失败状态退出。
+</details>
 
-## GitHub Actions
+## Notion 维护工具
 
-仓库根目录为`steam_sync`时，项目已经提供`.github/workflows/steam-to-notion.yml`。上传到GitHub后会在北京时间每天凌晨`03:40`自动执行，并支持在Actions页面通过`workflow_dispatch`手动启动。
+<details>
+<summary>进阶操作 · 修复关联、从 CSV 导入日期、应用模板或重建统计</summary>
 
-工作流使用`cron: "40 3 * * *"`和`timezone: "Asia/Shanghai"`指定北京时间。
+请先备份数据、暂停自动触发，并确认没有正在执行或未完成的计划。下面的示例在仓库根目录用 **PowerShell** 执行，假设已安装依赖、在本机设置好相应的环境变量。除带 `--dry-run` 的重建预览外，命令会直接写入 Notion。这里的模板操作会修改已有页面，不能用来创建数据库。
 
-希望由 Cloudflare 单独负责定时的用户，在[部署 Worker](cloudflare/README.md)并确认触发成功后，进入自己仓库的 **Settings → Secrets and variables → Actions → Variables → New repository variable**，将 `DISABLE_GITHUB_SCHEDULE` 设为 `true`。GitHub 自带的定时事件仍可能显示为跳过，手动和 API 触发照常执行。删除此变量即可恢复原生定时。不要停用整个同步工作流。
+**修复已有时长记录的 `GameLogRelation`**
 
-通过 GitHub 手动运行时，`sync_date` 留空即可。Cloudflare 会传入计划触发的北京时间日期，跨日排队的旧请求不能为新的一天创建计划。保活工作流不受这个开关影响。
+```powershell
+python notion_tools.py repair-relations `
+  --game-data-source-id $env:NOTION_GAME_DATA_SOURCE_ID `
+  --playtime-data-source-id $env:NOTION_PLAYTIME_DATA_SOURCE_ID
+```
 
-### 定时保活
+**对指定数据源下的所有页面应用模板**
 
-GitHub会在公开仓库连续60天没有活动时自动停用定时工作流，fork后的定时工作流也默认停用，详见[GitHub说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)。
+下面以游戏总表为例，先将 `TEMPLATE_ID` 替换为对应数据库的模板 ID。请勿对更新记录表批量套用模板。
 
-`.github/workflows/keepalive.yml`提供`Repository Keepalive`工作流，每周一北京时间`04:17`运行，也支持手动启动。它包含两个独立任务，互不依赖；其中一个失败时，另一个仍会执行。保活不需要Steam或Notion Secrets，不受数据同步任务成功或失败影响。
+```powershell
+python notion_tools.py apply-template `
+  --data-source-id $env:NOTION_GAME_DATA_SOURCE_ID `
+  --template-id "TEMPLATE_ID"
+```
 
-1. **API保活**：每次运行都为`steam-to-notion.yml`和`keepalive.yml`调用GitHub启用接口。处于`active`或`disabled_inactivity`状态时调用；处于`disabled_manually`或`disabled_fork`状态时跳过，保留用户主动停用或尚未启用fork的选择。一个工作流查询或启用失败后，仍会尝试另一个，最终将任务标记为失败。
-2. **默认分支空提交**：读取默认分支最新提交的提交者时间，满30天（按24小时计算）才添加一次空提交，否则成功结束且不产生提交。正常代码更新、合并上游和保活空提交都参与该判断，手动运行也遵循同一规则。空提交不改动任何文件，不需要时间戳文件。
+如果需要先清空页面内容再应用模板，可以显式追加 `--erase-content`。**该选项会删除页面现有内容**，使用前请确认已备份。
 
-没有其他代码更新时，正常约每35天产生一次空提交；某周漏跑或推送失败后，下一周会重新检查。检查本身和API调用不会改变用于判断的Git提交时间。
+**从 CSV 同步游戏总表的 `入库日期`**
 
-- 使用GitHub自动提供的`GITHUB_TOKEN`，API任务请求`actions: write`，空提交任务请求`contents: write`，不需要额外配置个人访问令牌。仓库或组织策略需要允许这些权限；默认分支保护规则如果禁止Actions直接推送，空提交任务会失败，但API任务仍会尝试保活。
-- 只在默认分支运行保活。推送不使用强制覆盖；若运行期间默认分支有并发更新导致推送被拒绝，会明确失败，留待后续检查。
-- GitHub[启用接口](https://docs.github.com/en/rest/actions/workflows#enable-a-workflow)明确支持将工作流设为`active`，对已启用工作流重复调用以保活的做法可参考[gh-workflow-keepalive](https://github.com/liskin/gh-workflow-keepalive)。官方没有承诺每次调用都重置60天计时，因此同时保留空提交机制。
-- 两个任务仍依赖GitHub的定时调度。如果`Repository Keepalive`本身已经停用，需要先在Actions页面重新启用；本方案不能保证在长期调度中断或持续权限错误时自动恢复。
-- 旧版本创建的`actions-keepalive`分支不再使用，可以保留，无需合并到默认分支。
+将文件放在仓库根目录并命名为 `entry-dates.csv`，或者把示例路径换成你的 CSV 完整路径。请勿将私人文件提交到仓库。
 
-### Fork使用与后续更新
+```powershell
+python notion_tools.py sync-entry-dates `
+  --data-source-id $env:NOTION_GAME_DATA_SOURCE_ID `
+  --csv-file-path ".\entry-dates.csv"
+```
 
-使用 Cloudflare 定时触发时，可按[首次配置 fork](cloudflare/README.md#创建并配置自己的-fork)设置自己的仓库和密钥。已有部署可直接查看[同步上游更新](cloudflare/README.md#同步上游更新)，确认这次更新是否需要重新部署 Worker。
+CSV 默认需要 `游戏名` 和 `入库日期` 两列。游戏名会先删除括号及括号中的内容，再与 Notion 游戏总表的 `Name` 字段按同样规则完全匹配。入库日期支持 `YYYY 年 M 月 D 日` 和 `D Mon YYYY` 两种格式，例如 `2026 年 6 月 1 日` 或 `29 May 2026`。如果 CSV 列名不同，可以追加 `--game-name-column` 和 `--entry-date-column` 覆盖。
 
-1. Fork仓库，只复制默认分支即可；在自己的仓库配置上述Actions Secrets。
-2. 进入Actions页面启用工作流。确认`Steam to Notion Sync`和`Repository Keepalive`都已启用。
-3. 选择`Repository Keepalive`，点击`Run workflow`，选择默认分支并运行一次，确认两个任务都成功。默认分支最新提交未满30天时，空提交任务会显示跳过，这是正常行为；API任务仍会执行。需要立即同步数据时，再手动运行`Steam to Notion Sync`。
-4. 上游发布新版本后，在自己仓库的Code页面点击`Sync fork` → `Update branch`，更新默认分支即可。更新包含本功能时，同样按第2、3步检查并启动保活。
+**从每条时长记录重建统计**
 
-上游和fork都可能在默认分支生成空提交，提交历史因此可能分叉，`Sync fork`更新时可能产生合并提交。空提交不改文件，本身不会引入内容冲突；如果只配置Secrets、不自行修改代码，仍可通过`Sync fork`更新。不要为了清除保活历史而强制覆盖分支。
+```powershell
+python notion_tools.py rebuild-derived-stats `
+  --game-data-source-id $env:NOTION_GAME_DATA_SOURCE_ID `
+  --playtime-data-source-id $env:NOTION_PLAYTIME_DATA_SOURCE_ID `
+  --period-data-source-id $env:NOTION_PERIOD_DATA_SOURCE_ID `
+  --summary-data-source-id $env:NOTION_SUMMARY_DATA_SOURCE_ID `
+  --dry-run
+```
 
-Secrets保存在仓库设置中，`Sync fork`不会覆盖它们。为保持更新简单，请通过Secrets配置个人信息；自行修改默认分支中的Python文件、README或工作流，仍可能与未来上游修改产生冲突。保活推送后，本地再次提交代码前可先运行`git pull --rebase origin main`（有未提交修改时先提交或暂存），以接收远程空提交。
+先核对 `--dry-run` 输出。确认后去掉 `--dry-run` 才会写入。重建按 `Date` 和 `DeltaMinutes` 重新生成月度和年度统计、修复时长记录的 `GameLogRelation` 和 `PeriodRelation`、覆盖游戏总表的 `PlayedYear`、`PlayedMonth`、`YearSummaryRelation`、`MonthSummaryRelation`，并重算月度和年度总结。多余的统计页默认归档，如需保留，请追加 `--keep-extra-period-stats`。
+
+工具默认从 `NOTION_API_KEY` 读取密钥，`NOTION_VERSION` 默认值与主程序一致。用 `python notion_tools.py --help` 查看可用命令。
+
+</details>
+
+## 反馈问题
+
+欢迎使用我制作的统计工具。项目代码由 Codex 生成。遇到问题可以到[项目 Issues](https://github.com/RagnarokWQJ/Steam_to_Notion/issues)反馈，最好能有 GitHub Actions 运行记录！请说明卡在哪一步、北京时间、出错步骤和脱敏后的报错末尾几行。不要贴密钥、完整计划、私人网址或含个人信息的截图。

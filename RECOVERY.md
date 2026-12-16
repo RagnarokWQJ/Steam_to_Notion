@@ -1,8 +1,52 @@
-# 同步计划与中断恢复
+# 同步失败后怎么办
 
-[使用说明](README.md) · [Cloudflare 定时与微信日报](cloudflare/README.md) · [同步主程序](main.py) · [计划编解码](sync_plan.py)
+[返回项目首页](README.md) · [第一次部署](cloudflare/README.md#第一次部署) · [手动建表和权限](NOTION.md) · [微信推送排查](cloudflare/README.md#常见问题与维护) · [恢复设计](#设计原则) · [容量实测](#容量实测)
+
+## 出错后怎么处理
+
+**先保留现场。** 不要删除「更新记录」、把 `Running` 改为 `Success`，也不要清空某天的记录。先花一分钟查清今天是否已经记账。网页里的时间以北京时间为准，GitHub 或 Notion 的界面可能按你的设备时区显示。
+
+1. **打开自己的 GitHub 仓库**，点 **Actions → Steam to Notion Sync**。从微信点「查看详情 → 查看 GitHub」也能进入运行详情或列表。若有 **Queued（排队中）** 或 **In progress（运行中）**，等它完成。看到「已受理补跑」先查新任务。Worker 默认在触发约 10 分钟后检查，检查前请勿抢先重跑。
+2. **打开 Notion 的「更新记录」**，按 `DateTime` 降序，找到今天的 `Daily` 或 `Initial`，看 `Status`、`ErrorNum`。若最新行是 `SameDayRepeat`，继续往前找当天第一次的记录。`DateTime` 是记录创建时使用的快照时间，正文里的「归属日期」可以是昨天。前一天还有 `Running` 也要保留。
+3. **记下第一处错误**。点击 GitHub 最新一次失败的运行 → **sync** → 带红叉的步骤，展开 **Run sync** 查看末尾报错及上方对应的 `[ERROR]` 或 `[WARN]`。如错误出在 **Checkout** 或 **Install dependencies**，当次还未执行同步脚本。可参考 [GitHub 运行日志说明](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs)。
+
+| 看到的情况 | 下一步 |
+| --- | --- |
+| 没收到微信，GitHub 已成功，今天首次记录为 `Success` 且 `ErrorNum = 0` | 当天已记账。看 [Worker 日志和微信通道](cloudflare/README.md#常见问题与维护)，无需为了收消息重复运行 |
+| 有 `Success` 但微信提示「当日已记账，本次触发或运行异常」 | 对照当天首次记录与最新运行。后续同日刷新失败不会撤销已完成的记账 |
+| GitHub 已失败，`Initial` 或 `Daily` 仍为 `Running` | 存在可能写了一半的计划。先排除权限或网络问题再[手动补跑一次](#手动补跑一次)。程序会用原数据补齐 |
+| GitHub 没有运行或失败，Notion 也没有当天记录 | 先确认进入的是自己仓库、数据源无误、Worker 已结束且没有补跑。首次未保存快照时只能按再运行时的 Steam 累计值计算 |
+| 首次运行提示表结构不符、读取更新记录失败或分页不全 | 核对[字段和类型](NOTION.md#c-更新记录)、[连接授权](NOTION.md#创建同步用的连接)、[数据源 ID](NOTION.md#复制数据源-id) 和网络。不要用一张新空表替换原来的更新记录 |
+| GitHub 记录是旧版的 `Scheduled · Skipped` | 当次没有执行同步。查看 `workflow_dispatch` 触发的运行和 Notion 结果，再[确认定时来源](cloudflare/README.md#确认只有一个定时来源) |
+| 出现 `Dispatch date differs` 或 `Steam snapshot crossed midnight` | 已跨北京时间零点。核对旧计划是否恢复、今天是否已记账，再按今天的实际情况决定是否发起新运行。不要用旧日期反复提交 |
+| `Invalid or duplicate Index` 或 `Invalid or duplicate game page` | 检查新建表中是否有实际的空白行、非数字编号或重复游戏。旧表先备份并按编号核实，切勿批量清空。 |
+| 计划校验、数据冲突、容量或账号错误 | 暂缓补跑，按下方[需要人工核对的情况](#需要人工核对的情况)处理 |
+
+### 手动补跑一次
+
+1. 确认没有正在执行、等待或即将自动补跑的任务。即便 GitHub 已显示红叉，Worker 也可能还在等检查时间。若已收到「GitHub 已受理补跑」，等待那次运行结束再判断，之后不会有第二条自动通知。
+2. 回到自己仓库 **Actions → Steam to Notion Sync → Run workflow（运行工作流）**。分支选 `main`，**日期输入框 `sync_date` 留空**，点绿色 **Run workflow**。这是一次真实写入。跨天时尤其要从列表发起新运行，旧运行的 **Re-run jobs（重新运行作业）** 可能携带原触发日期。
+3. 查看新运行的 **sync → Run sync**。有待恢复计划时会出现 `Resuming ... plan ...`。先确认原编号变为 `Success`，再看本次是否有新的 `Daily` 或 `SameDayRepeat`。同日刷新不再增加时长，手动运行也不会发送微信。
+4. 若仍失败，保留原记录，检查原因后再处理。求助时可提供北京时间、运行模式和去掉私人信息后的报错。不要公开密钥、整份计划或整段原始日志。
+
+**例子**　早上 05:20 的第 167 条记录变成 `Running` 后中断。05:30 收到微信说「已受理补跑」。先等 GitHub 中较新的那次结束，回到 Notion 看第 167 条是否已改成 `Success`。随后又有一条 `SameDayRepeat` 也正常，原来的每日明细只会记一次。
+
+### 需要人工核对的情况
+
+| 报错或异常 | 安全处理 |
+| --- | --- |
+| 计划正文缺失、校验失败或格式不支持 | 保留 `Running` 和已有明细，确认仓库版本、账号和表。若有可信原件，用 Notion 历史版本或备份恢复完整正文。没有原件就先人工核对，不能修改摘要或直接标记成功 |
+| 同一游戏同一天出现多条明细、累计被改动或 `Steam total decreased` | 保存备份，对照报错的 AppID、日期、分钟、Steam 数据和关联。不要整天删除记录或降低累计值来绕过检查 |
+| 日志显示 `Sync plan exceeds` | 压缩后的完整请求仍超限，本次新计划尚未修改业务表。记下模式、游戏数量和字节数。相同数据反复重试无法减小计划。当前不支持分批初始化，见[容量实测](#容量实测) |
+| 数据源或 Steam 账号变更 | 核对 GitHub Secrets，确认能否恢复原配置。在原配置完成未结束的计划后再迁移。不要将另一个人的账号或空表接到原计划上 |
+
+计划只能恢复已经完整保存的快照。无法自动找回升级前已经遗失的明细、被删除的原计划或没有采到的 Steam 快照。下面是维护者使用的设计与测试说明。
+
+---
 
 ## 设计原则
+
+相关代码见[同步主程序](main.py)、[计划编解码](sync_plan.py)和[定时检查](cloudflare/worker.js)。
 
 1. **先恢复，再采样。** 读取全部更新记录，检查数字编号、最新日期和未完成任务。存在待恢复计划时先用原快照补齐，失败就停下，禁止在半成品上继续计算新时长。
 2. **首次每日快照固定归属。** 使用北京时间。同步日 D 的 `Daily` 记录归到 D 的前一天，每天最多一份。恢复不改原时间、原值、目标值或首次发现游戏时的判断。
@@ -26,7 +70,7 @@
 
 ## 存储与判定
 
-- 更新记录沿用原来的数字 `Index`、`Mode`、`DateTime`、`Status` 和计数列。编号最大的记录决定最近一次同步日期。旧 `CompletedWithErrors` 没有可供重放的计划，保留原有同日判断，必要时人工核对旧数据。只有整个更新记录表查询完整且为空时才允许初始化。
+- 更新记录沿用原来的数字编号 `Index`（标题列）、`Mode`、`DateTime`、`Status` 和计数列。编号最大的记录决定最近一次同步日期。旧 `CompletedWithErrors` 没有可供重放的计划，保留原有同日判断，必要时人工核对旧数据。只有整个更新记录表查询完整且为空时才允许初始化。
 - `Initial` 以当前 Steam 累计值建立未记录时长基准，不生成每日明细。以后 `Daily` 首次发现游戏时，0 分钟只建档，1～480 分钟记入明细，超过 480 分钟归入未记录历史。已有游戏即使一天增加超过 8 小时也照常记录。同日刷新首次发现游戏时沿用原行为，只建基础页，下次按已有游戏计算。
 - 计划由数据源及 Steam 账号的摘要、编号、版本、采样时间、归属日、变动游戏的 AppID、原页面 ID、前后累计和未记录分钟、待记增量、取得的成就与元数据、近期状态清理清单及计数组成。根据日期和 AppID 可唯一推导需要核对的月年和关联。计划不包含 API 密钥。更新记录表会包含游戏信息，请限制共享范围。
 - 计划保存在更新记录页面的正文代码块中。`Running` 中的计数是计划值，成功后才作为完成计数。
@@ -94,21 +138,6 @@ AppID,原页面ID,近期游玩,近期分钟,商店,封面,图标
 4. 明文超限时，对紧凑文本做 zlib 压缩和 Base64 编码，重建完整请求再测一次。压缩后仍超限则停止，既不发送该计划，也不写入该批业务数据。使用一张页面保存完整计划，暂不拆分或分批初始化。
 5. [同步程序](main.py) 一次提交更新记录属性及正文。读回所有代码块后依序拼接，识别格式和编码，必要时解压，先验 SHA-256 再解析表格。首次保存时还要比对原始计划和读回对象。恢复时核对账号及数据源摘要、编号、模式和日期。任一检查失败都停止，保留现场。
 
-## 出错后怎么处理
-
-| 现象 | 操作 |
-| --- | --- |
-| GitHub 仍在排队或运行 | 等当前任务结束，避免同时启动本地脚本 |
-| GitHub 失败且更新记录仍为 Running | 检查失败步骤，恢复网络或权限后在同一仓库手动执行 Run workflow。保留原日志和正文 |
-| 读取更新记录或分页失败 | 检查表权限、最新 Index 和 DateTime、数据源及网络连接。读取失败时不清空更新记录 |
-| 计划缺失、校验失败或出现不支持的格式 | 保留 Running 和已写明细，先确认代码版本和表是否正确。若有可信原件，用 Notion 版本历史或备份恢复完整原正文后重跑。没有原件时先人工核对，禁止手改摘要或直接标记成功 |
-| 同一游戏同一日期存在多条明细，或累计被人工修改 | 对照 Actions 报出的 AppID、日期、分钟和关联，先备份再人工核对。不要整日删除 |
-| 日志显示 `Sync plan exceeds` | 压缩后请求仍超限，本批业务表未修改。保存日志中的模式、游戏数量和字节数。相同数据反复重试不能缩小计划，当前版本无法分批初始化 |
-| 旧任务成功后新一次同日刷新失败 | 检查当日 Daily 状态和 Actions 的失败原因。刷新失败不会取消已完成的记账 |
-| 数据源或账号变更 | 先在原配置完成所有未结束计划，之后再迁移。不要混用不同账号和表 |
-
-计划只覆盖启用此版本后保存的快照。无法自动恢复升级前已经遗失的明细、被删除的原计划或没有获取过的 Steam 快照。
-
 ## 容量实测
 
 **限制作用于一次计划的完整请求体。** 初始化通常包含所有游戏，日常只保存要变动的游戏和恢复参数。名称长度、图片网址、成就信息和压缩率都会影响容量。下表记录离线样本的请求字节数，1 KB = 1,000 字节。列中的旧版数值来自替换前对相同样本的测量，仅供对照。项目只保留新的编解码实现。
@@ -139,7 +168,7 @@ AppID,原页面ID,近期游玩,近期分钟,商店,封面,图标
 python -B -m unittest discover -s tests -p test_sync_plan.py -k test_capacity
 ```
 
-在 GitHub Actions 日志中搜索 `Sync plan`。以下是上面两款游戏示例的输出。正常保存时 `final_request_bytes` 为选中请求的大小，超限报错时为最后尝试的压缩请求大小。实际数据源 ID 和游戏内容会影响结果。
+在 GitHub Actions 日志中搜索 `Sync plan`。以下是上面两款游戏示例的输出，测试数据源 ID 为 `log`。正常保存时 `final_request_bytes` 为选中请求的大小，超限报错时为最后尝试的压缩请求大小。实际数据源 ID 和游戏内容会影响结果。
 
 ```text
 Sync plan index=167 mode=Daily steam_games=2 changed_games=2 encoding=plain plain_request_bytes=1965 final_request_bytes=1965 max_request_bytes=500000
@@ -147,7 +176,13 @@ Sync plan index=167 mode=Daily steam_games=2 changed_games=2 encoding=plain plai
 
 ## Worker 运行限制
 
-在 Cloudflare 的 Scheduled 调用中查看 CPU time。默认等待 10 分钟主要占用总耗时，JSON 解析和生成通知等操作仍占用 CPU。免费版每次 Cron 有 10 ms 的 CPU 预算。见 [Cloudflare 限制](https://developers.cloudflare.com/workers/platform/limits/)。
+在 Cloudflare 的 **Workers 和 Pages → 自己的 Worker → Observability（可观察性）→ Logs（日志）** 中打开事件类型为 `scheduled` 的定时调用。普通 `GET /` 是访问状态页，不能用它估算定时检查开销。
+
+- `cpuTimeMs` 是实际 CPU 时间。免费版每次 Cron 有 10 ms 的 CPU 预算，解析接口响应和构造消息都需要 CPU 时间。
+- `wallTimeMs` 是包含定时等待和网络往返的总耗时。默认等待 10 分钟时看到约 600,000 ms 很正常，单次 Cron 总时限为 15 分钟。`CHECK_DELAY_MINUTES` 只接受 1～12 的整数。
+- `outcome = ok` 表示 Worker 自身运行结束。还要按[首次验收](cloudflare/README.md#确认第一次自动同步)核对 GitHub、Notion 和微信。超时或服务中断可能导致整条消息缺失。
+
+参考 [Cloudflare 执行限制](https://developers.cloudflare.com/workers/platform/limits/) 和 [Workers 日志](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)。
 
 ## 本地验证
 

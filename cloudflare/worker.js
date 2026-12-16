@@ -258,7 +258,10 @@ async function inspect(config, report, day, first) {
         });
         if (!response.ok) return "⚠️ 无法排除其他任务，未补跑";
         const recent = (await response.json()).workflow_runs;
-        const latest = recent[0];
+        // Older forks may still have skipped schedules that never ran the sync job.
+        const latest = recent.find(item =>
+            !(item.event === "schedule" && item.status === "completed" && item.conclusion === "skipped"));
+        if (!latest) return "⚠️ 最近记录中未找到本次运行，未补跑";
         if (latest.id !== run.id || latest.run_attempt !== run.run_attempt ||
             recent.some(item => item.status !== "completed")) {
             return "⚠️ 已有其他运行，请检查 GitHub";
