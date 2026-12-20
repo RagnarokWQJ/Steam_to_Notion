@@ -8,7 +8,7 @@ from uuid import UUID
 
 import main as m
 import sync_plan as sp
-from test_sync import Database, game, stamp
+from test_sync import PowerLoss, Database, game, stamp
 
 
 def make_sample(config, rng, kind, count):
@@ -64,7 +64,7 @@ def sizes(config, plan):
     text = sp.serialize(plan)
     lengths = []
     for encoding in ("plain", "zlib+base64"):
-        body["children"] = sp.encode_plan(text, encoding)
+        body["children"] = sp.plan_blocks(plan, text, encoding)
         lengths.append(len(m.requests.Request("POST", "https://api.notion.com/v1/pages", json=body).prepare().body))
     return lengths
 
@@ -104,7 +104,7 @@ class PlanTest(unittest.TestCase):
             text = sp.serialize(plan)
             for encoding in ("plain", "zlib+base64"):
                 with self.subTest(kind=kind, count=count, encoding=encoding):
-                    blocks = sp.encode_plan(text, encoding)
+                    blocks = sp.plan_blocks(plan, text, encoding)
                     self.assertEqual(sp.decode_plan(blocks), plan)
 
     def test_readable_rows_and_exact_urls(self):
@@ -190,8 +190,8 @@ class PlanTest(unittest.TestCase):
         db = Database(initialized=False)
         plan = make_sample(db.cfg, Random(0), "initial", 5000)
         steam = [m.planned_game(c) for c in plan["changes"]]
-        db.stop = ("timeout", 2501)
-        with self.assertRaises(RuntimeError):
+        db.stop = ("after", 2501)
+        with self.assertRaises(PowerLoss):
             db.sync(steam=steam)
         self.assertEqual(len(db.tables["games"]), 2500)
         blocks = db.blocks["log-1"]

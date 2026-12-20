@@ -192,32 +192,54 @@ async function readDaily(report, day) {
             "Notion-Version": "2025-09-03"
         },
         body: JSON.stringify({
-            filter: { and: [
-                { property: "DateTime", date: { on_or_after: day + "T00:00:00+08:00" } },
-                { property: "DateTime", date: { before: tomorrow + "T00:00:00+08:00" } }
+            filter: { or: [
+                { and: [
+                    { property: "DateTime", date: { on_or_after: day + "T00:00:00+08:00" } },
+                    { property: "DateTime", date: { before: tomorrow + "T00:00:00+08:00" } }
+                ] },
+                { property: "Status", select: { equals: "Running" } }
             ] },
             page_size: 10
         })
     });
     if (!response.ok) throw new Error("Notion HTTP " + response.status);
     const data = await response.json();
-    if (!Array.isArray(data.results) || data.has_more !== false || data.request_status?.type === "incomplete") {
+    if (!Array.isArray(data.results) || data.has_more !== false || data.next_cursor != null ||
+        ("request_status" in data && data.request_status?.type !== "complete")) {
         throw new Error("Notion 查询不完整");
     }
     let daily = null;
+    let pending = null;
+    let repeatWarning = false;
     for (const row of data.results) {
         const p = row.properties;
         const mode = p.Mode.select.name;
-        if (mode === "SameDayRepeat") continue;
-        const time = beijingTime(new Date(p.DateTime.date.start));
+        const start = p.DateTime.date.start;
+        if (typeof start !== "string" || !start.includes("T")) throw new Error("Notion 日期异常");
+        const time = beijingTime(new Date(start));
         const status = p.Status.select.name;
         const errors = p.ErrorNum.number;
-        if (daily || !["Initial", "Daily"].includes(mode) || time.slice(0, 10) !== day ||
-            !["Running", "Success", "CompletedWithErrors"].includes(status) || !Number.isInteger(errors)) {
+        if (!["Initial", "Daily", "SameDayRepeat"].includes(mode) ||
+            !["Running", "Success", "CompletedWithErrors"].includes(status) || !Number.isInteger(errors) || errors < 0) {
+            throw new Error("Notion 更新记录异常");
+        }
+        if (status !== "Running" && time.slice(0, 10) !== day) throw new Error("Notion 日期异常");
+        if (status === "Running") {
+            if (pending) throw new Error("存在多个未完成计划");
+            pending = { status, mode, errors, prior: time.slice(0, 10) !== day };
+            if (pending.prior) continue;
+        }
+        if (mode === "SameDayRepeat") {
+            if (errors || status === "CompletedWithErrors") repeatWarning = true;
+            continue;
+        }
+        if (daily) {
             throw new Error("Notion 更新记录冲突");
         }
         daily = { time: time.slice(11, 16), status, mode, errors, count: p.CreatedPlaytimeRecordNum?.number };
     }
+    if (pending && (pending.prior || pending.mode === "SameDayRepeat")) return pending;
+    if (daily && repeatWarning) daily.repeatWarning = true;
     if (!daily && data.results.length) throw new Error("只有同日重复记录");
     return daily;
 }
@@ -238,7 +260,15 @@ async function inspect(config, report, day, first) {
         }
         if (run.status !== "completed") return "⏳ GitHub 仍在排队或运行，未补跑";
     }
-    if (daily?.status === "Success" && daily.errors === 0) {
+    if (daily?.status === "Running" && daily.errors > 0) return "🔴 同步中断，计划已保留，请人工核查";
+    if (daily?.prior) return "⚠️ 往日计划未完成，未补跑";
+    if (daily?.mode === "SameDayRepeat") return "⚠️ 同日刷新未完成，未补跑";
+    if (daily?.repeatWarning) return "⚠️ 同日刷新有异常，请核查更新记录";
+    if (daily?.status === "Success" && daily.errors > 0) {
+        const count = Number.isInteger(daily.count) ? `，新增 ${daily.count} 条` : "";
+        return `⚠️ 已记账${count}，请核查更新记录和统计`;
+    }
+    if (daily?.status === "Success") {
         if (first.error || (run && run.conclusion !== "success")) return "⚠️ 当日已记账，本次触发或运行异常";
         if (daily.mode === "Initial") return "✅ 初始化完成";
         const count = Number.isInteger(daily.count) ? `，新增 ${daily.count} 条` : "";
@@ -251,6 +281,7 @@ async function inspect(config, report, day, first) {
     if (!run || !["failure", "timed_out", "startup_failure"].includes(run.conclusion)) {
         return first.error || "⚠️ 未确认每日同步，未补跑";
     }
+    if (run.run_attempt !== 1) return "⚠️ 运行次数异常或已有重试，未补跑";
     if (beijingTime(new Date()).slice(0, 10) !== day) return "⚠️ 已跨日，未补跑";
     try {
         const response = await githubRequest(config, `/runs?branch=${branch}&per_page=5&exclude_pull_requests=true`, {

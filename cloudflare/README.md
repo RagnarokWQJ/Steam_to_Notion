@@ -17,7 +17,7 @@
 
 **已经有数据的用户**，请先看[同步上游更新](#同步上游更新)。只用 GitHub 定时的旧 Fork 合并新版后会停止自动运行，请提前准备好切换方式。若只是要给现有 Worker 加微信，可以直接去[启用微信日报与自动补跑](#启用微信日报与自动补跑)，再核对代码版本。
 
-> **先区分三个位置。** GitHub 仓库存放程序，Actions 负责在云端运行它。Notion 保存游戏数据，当前需要[手动建表](../NOTION.md)。Cloudflare Worker 负责定时触发、检查结果和发送通知。全程使用自己的账号。公开 Fork 的[运行日志](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs)可能含游戏名、编号和统计信息。请先确认能接受这个可见范围，密钥只填在指定的密钥框里。
+> **先区分三个位置。** GitHub 仓库存放程序，Actions 负责在云端运行它。Notion 保存游戏数据，当前需要[手动建表](../NOTION.md)。Cloudflare Worker 负责定时触发、检查结果和发送通知。全程使用自己的账号。公开 Fork 的[运行日志](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs)会显示时间、条数、计划编号、操作序号和异常周期。旧版日志可能还有具体游戏信息。请先确认能接受这个可见范围，密钥只填在指定的密钥框里。
 
 ## 准备自己的仓库和数据
 
@@ -69,15 +69,15 @@
 
 ### 运行并检查初始化
 
-> **这一步会真实写入 Notion。** 仅全新空表需要初始化。已有正常记录的用户可[继续配置 Cloudflare](#登录-cloudflare)，白天主动运行可能让今天刚玩的分钟被记到昨天。
+> **这一步会真实写入 Notion。** 仅首次建立 Steam 基准时需要初始化。游戏总表可保留[手工游戏或草稿](../NOTION.md#a-游戏总表)，其余已配置的表须为空。已有正常记录的用户可[继续配置 Cloudflare](#登录-cloudflare)，白天主动运行可能让今天刚玩的分钟被记到昨天。
 
 1. 打开自己仓库的 **Actions → Steam to Notion Sync**。确认没有 **Queued（排队中）** 或 **In progress（运行中）** 的任务。
 2. 点列表右上方 **Run workflow（运行工作流）**，分支选 `main`，日期输入框 `sync_date` **留空**，点面板里的绿色 **Run workflow** 确认一次。等几秒再刷新列表，不要反复点击。[GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 3. 点击列表最上方的新运行，进入左侧 **sync**，展开 **Run sync（执行同步）**。第一次可能需要较长时间，可以关掉网页稍后回来查看。黄色表示还没结束，绿色对勾表示脚本完成，红叉则展开失败的步骤，查看末尾几行。
-4. 打开 Notion「更新记录」。应能看到 `Mode = Initial`、`Status = Success`、`ErrorNum = 0`。运行中可短暂显示 `Running`。首次 `NotionGameNum` 可能是 0，它统计的是写入前的游戏数。此时「时长记录」为空很正常，下一次跨天同步才会记录新增分钟。**手动运行不会发微信。**
-5. 查看「游戏总表」是否有自己的游戏，挑两款熟悉的对照累计分钟。日志中搜索 `Fetched Steam games.`，看 `owned_count` 和 `merged_count` 是否合理。近期家庭共享游戏可能让结果和 Steam 客户端略有差异。
+4. 打开 Notion「更新记录」。应能看到 `Mode = Initial`、`Status = Success`、`ErrorNum = 0`。运行中可短暂显示 `Running`。首次 `NotionGameNum` 应为 0，它统计写入前已有的 Steam 游戏页，不计手工页。此时「时长记录」为空很正常，下一次跨天同步才会记录新增分钟。**手动运行不会发微信。**
+5. 查看「游戏总表」是否有自己的游戏，挑两款熟悉的对照累计分钟。日志中搜索 `Steam games owned=`，看已拥有和合并后的游戏数量（`merged`）是否合理。近期家庭共享游戏可能让结果和 Steam 客户端略有差异。
 
-**如果几百款游戏只出现几款，即使是绿色也先不要开定时。** 其中一个 Steam 接口失败时程序可能只拿到部分游戏。先看是否有 `GetOwnedGames failed`，排查账号、密钥和可见性。已写入的初始化记录会影响下一次记账，切勿为了重试清空记录。其他错误按[常见问题](#常见问题与维护)或[中断恢复说明](../RECOVERY.md#出错后怎么处理)处理。
+**如果几百款游戏只出现几款，即使是绿色也先不要开定时。** 检查账号、密钥和游戏详情可见性。初始化要求已拥有和近期游玩两个接口均返回有效数据。若出现 `Steam owned library` 或 `Steam recent library` 的重试提示，请先核对相应接口。已写入的初始化记录会影响下一次记账，切勿为了重试清空记录。其他错误按[常见问题](#常见问题与维护)或[中断恢复说明](../RECOVERY.md#出错后怎么处理)处理。
 
 到这里已经能手动同步。默认方案继续下文。只想使用 GitHub 自带定时的用户，可转到[备用方案](../github-schedule/README.md#启用每日同步)。
 
@@ -232,13 +232,18 @@
 | 检查时的情况 | Worker 操作 |
 | --- | --- |
 | 当天 Daily 成功且 ErrorNum 为 0 | 报告每日成功和新增条数，0 条也可以是正常同步 |
-| 当天 Initial 成功 | 报告初始化完成 |
+| 当天 Initial 成功且 ErrorNum 为 0 | 报告初始化完成 |
+| `Success` 且 `ErrorNum > 0` | 已完成核心记账，提示检查更新记录、统计或近期数据。无需再次记账 |
+| `Running` 且 `ErrorNum > 0` | 提醒人工核查，保留计划，不补跑 |
+| 往日仍有未完成计划、同日刷新未完成或有异常 | 提醒检查，不追加任务 |
 | 本次任务仍在排队、等待或运行 | 报告仍在运行，不追加任务 |
-| GitHub 确认本次运行失败或超时。当天的首次记录缺失，或这条记录是 `Daily / Running` 且 `ErrorNum` 为 0 | 按下方规则核对最近运行，符合条件时最多追加一次补跑。消息写明是否受理，取得运行 ID 后会附上补跑链接 |
+| GitHub 确认首次尝试失败或超时。Notion 查询完整且无记录，或只有未结束的 `Daily / Running` 且 `ErrorNum` 为 0 | 按下方规则核对最近运行，符合条件时最多追加一次补跑。消息写明是否受理，取得运行 ID 后会附上补跑链接 |
 | 当天仅有 SameDayRepeat、记录冲突、查询失败、任务被取消、初始化未完成、已跨日或无法确认首次请求是否受理 | 报告异常或未知，保留现场 |
 | 当天已成功，但当前触发或任务异常 | 提示当日已记账并报告本次异常 |
 
-**补跑前如何排除重复任务**　Worker 查看该工作流在 `main` 上的最近 5 条记录，要求全部已结束。判断哪次运行最新时，只略过同时满足 `event=schedule`、`status=completed`、`conclusion=skipped` 的记录。剩下的第一条记录必须与本次失败的运行 ID 和尝试次数一致。如果找不到本次运行、尝试次数有变化，或有更新的实际定时任务，Worker 会发消息提示检查，不会补跑。
+**如何区分同日和跨日**　一次查询同时检查北京时间当天的更新记录，以及所有日期的 `Running`。只看属性，不下载计划正文。结果超过一页（10 条）、查询不完整或多份计划未结束时不自动补跑。工作流还在排队或运行时优先报告待完成。若脚本在创建计划前失败，Notion 可能没有可用的错误标记，此时仍可能申请一次补跑，脚本会重新核对配置与数据。
+
+**补跑前如何排除重复任务**　只有北京时间仍是触发当天，GitHub 已返回本次运行 ID，且 `run_attempt = 1`，才考虑补跑。Worker 查看该工作流在 `main` 上的最近 5 条记录，要求全部已结束。判断哪次运行最新时，只略过同时满足 `event=schedule`、`status=completed`、`conclusion=skipped` 的记录。剩下的第一条记录必须与本次失败的运行 ID 和尝试次数一致。如果找不到本次运行、尝试次数有变化，或有更新的实际定时任务，Worker 会发消息提示检查，不会补跑。
 
 GitHub 和 Notion 的判断以同一北京时间自然日为准。拿到运行 ID 时会查询对应的 GitHub 运行状态。旧运行和当天的重复刷新都不能替代当天的 `Daily` 记录。微信消息包含简要结论和 GitHub 链接，不包含游戏清单。若 GitHub 配置正常，即使日报设置有误，Worker 仍会尝试触发 GitHub，但不会自动补跑。
 
@@ -254,7 +259,9 @@ GitHub 和 Notion 的判断以同一北京时间自然日为准。拿到运行 I
 2. 保活产生的空提交可能让自己的分支显示领先上游。空提交不改文件，通常可正常合并。若 GitHub 提示文件冲突，请先停下，保存冲突文件名。不要为解决冲突直接点 **Discard changes（丢弃修改）**。有经验的用户可以按提示创建拉取请求处理冲突，保留自己的修改。[GitHub 同步 fork 说明](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/syncing-a-fork)
 3. 根据更新内容完成对应操作。同步仓库代码会保留仓库设置里的 Secrets。Cloudflare 中已部署的 Worker 和 Cron 规则由自己的账号单独管理。
 
-**使用 Cloudflare 的用户**　打开 `.github/workflows/`，确认同步工作流只剩 `workflow_dispatch`，且该目录下没有保活工作流。已正常收到日报、只想停用 GitHub 定时的用户，更新 GitHub 工作流即可。若还要让 Worker 在判断补跑时忽略旧 Fork 的跳过记录，按下表更新 Worker。
+**使用 Cloudflare 的用户**　打开 `.github/workflows/`，确认同步工作流只剩 `workflow_dispatch`，且该目录下没有保活工作流。**本次可靠性更新同时修改了同步程序和 Worker。** 同步 Fork 后打开自己仓库的 `cloudflare/worker.js`，按[替换示例代码并发布](#替换示例代码并发布)覆盖原生产 Worker 的代码，保留变量、密钥和唯一的 Cron。无需改表、增加凭据或重跑初始化。不会自动覆盖你在 Cloudflare 的部署。下一次定时后，按[验收步骤](#确认第一次自动同步)核对微信消息和 Notion 的状态及异常数。
+
+请在新版工作流成功运行后再添加[手工游戏](../README.md#在游戏总表添加手工游戏)。若看到 `GAME_IDENTITY` 或 `page_end`，按[原页核对步骤](../RECOVERY.md#核对游戏总表身份)处理，不要批量删除手工页。
 
 此前用过 `DISABLE_GITHUB_SCHEDULE` 时，确认更新生效后可在 **Settings（设置）→ Secrets and variables（密钥和变量）→ Actions → Variables（变量）** 删除这个旧变量。保留它也不会影响新版。只删除旧变量无法切换定时方案。
 
@@ -279,7 +286,7 @@ GitHub 和 Notion 的判断以同一北京时间自然日为准。拿到运行 I
 | 初次运行报 `Missing synchronization configuration` | 检查[仓库密钥清单](#核对-github-的密钥清单)，尤其是漏填、错别字、填到了 Variables 或填到了另一个仓库。 |
 | GitHub 的 Run sync 提示 Notion 401 / 404 或找不到数据库 | 核实写入令牌、[数据源 ID](../NOTION.md#复制数据源-id) 和连接授权范围。表能在浏览器中打开，不代表连接已获授权。 |
 | Notion 报 `validation_error`、列名或属性类型错误 | 对照[手动建表指南](../NOTION.md)检查报错中的表名、列名和类型，特别是 `Status` 单选和三种时长列。若有 `Running`，保留页面。 |
-| 微信提示「无法核实 Notion 更新记录」 | 先查 GitHub 与更新记录，再核对 Worker 的**只读**连接和更新记录数据源。同日超过 10 行或多条首次记录也会触发保护。 |
+| 微信提示「无法核实 Notion 更新记录」 | 先查 GitHub 与更新记录，再核对 Worker 的**只读**连接和更新记录数据源。当天记录加上往日未完成计划超过 10 行，或有多条首次记录，也会触发保护。 |
 | 有触发记录却没收到微信 | 核实五项生产配置。若 Worker 日志提示 Server酱未确认受理，检查 Turbo SendKey、消息通道和额度。再到微信查看服务号和消息免打扰。 |
 | 提示「请将 GITHUB_REPOSITORY 设为…」 | 检查「生产」环境中的文本（Text）变量，值应为 `所有者/仓库名`。 |
 | 提示「缺少 GITHUB_TOKEN」或 GitHub HTTP 401 | 检查「生产」环境中的密钥（Secret）名称和令牌有效期，确认值只含令牌本身。 |
@@ -288,6 +295,8 @@ GitHub 和 Notion 的判断以同一北京时间自然日为准。拿到运行 I
 | 状态页提示「GitHub 请求超时、连接失败或返回数据异常」 | 在生产环境点 **访问（Visit）**，等一分钟再刷新。若持续出现，去 **Observability → Logs** 查看本次 GET 的错误，另查定时调用和 GitHub 运行记录，避免盲目补跑。 |
 | GitHub HTTP 422 | 检查 `main` 分支是否存在、默认分支上的工作流是否声明 `workflow_dispatch`、Actions 是否已启用。 |
 | GitHub HTTP 429 | 先停止反复刷新和手动触发，等 GitHub 的限流解除后再核对已有运行。 |
+| 微信提示「已记账」并要求核查 | 找到 `Success` 且 `ErrorNum > 0` 的记录，在 Actions 搜索 `PERIOD_CHECK`、`SUMMARY_CHECK`、`PERIOD_READBACK` 或 `Recent games unavailable`，按[恢复指南](../RECOVERY.md#统计异常怎么处理)核对。 |
+| 微信提示「请人工核查」 | 保留原计划，先核对[创建结果和冲突](../RECOVERY.md#需要人工核对的情况)。不要直接删除运行记录。 |
 | Worker 成功，但看不到同步结果 | 按日志中的运行 ID 进入 GitHub，检查是否仍在排队、运行失败或脚本提前退出。 |
 | 计划时间到了却没有运行 | 核对生产版本、UTC 表达式和触发事件历史，再检查 GitHub 工作流是否处于启用状态。 |
 

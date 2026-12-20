@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
@@ -18,8 +18,9 @@ from typing import Optional
 
 import requests
 
-import sync_plan
 import notion_tools
+import sync_plan
+from notion_tools import get_notion_relation_id_list
 
 
 NOTION_VERSION_DEFAULT = "2025-09-03"
@@ -161,7 +162,7 @@ class NotionGamePage:
     page_id: str
     app_id: int
     name: str
-    total_playtime_minutes: int
+    total_playtime_minutes: Optional[int]
     store_url: Optional[str]
     total_achievement: Optional[int]
     achieved_achievement: Optional[int]
@@ -180,6 +181,8 @@ class NotionGamePage:
     complete_month: Optional[str]
     full_achievement_year: Optional[str]
     full_achievement_month: Optional[str]
+    invalid_formulas: set = field(default_factory=set)
+    pending_links: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -219,6 +222,12 @@ class SyncLogState:
     last_update_datetime: Optional[datetime] = None
     pending_page_id: Optional[str] = None
     mode: Optional[str] = None
+    completed: list = field(default_factory=list)
+    steam_count: int = 0
+    game_count: int = 0
+    error_count: int = 0
+    latest_page_id: Optional[str] = None
+    status: Optional[str] = None
 
 
 class RequestRateLimiter:
@@ -324,6 +333,73 @@ def format_beijing_datetime_for_notion(current_datetime: datetime) -> str:
     return current_datetime.astimezone(BEIJING_TIMEZONE).replace(microsecond=0).isoformat()
 
 
+class RetryBudget:
+    """One allowance for extra waits and retry calls across a whole sync, including worker threads."""
+
+    def __init__(self):
+        self.seconds = 60.0
+        self.blocked_hosts = set()
+        self.local = threading.local()
+        self.lock = threading.Lock()
+
+    def reserve(self, seconds):
+        with self.lock:
+            if seconds > self.seconds:
+                return False
+            self.seconds -= seconds
+            return True
+
+    def wait(self, seconds):
+        if not self.reserve(seconds):
+            return False
+        time.sleep(seconds)
+        return True
+
+
+retry_budget = RetryBudget()
+
+
+class Unconfirmed(RuntimeError):
+    """A read, or the result of a write, could not yet be confirmed."""
+
+
+class RateLimited(RuntimeError):
+    """The server requires a pause longer than the remaining retry budget."""
+
+
+class Conflict(ValueError):
+    """Do not issue another create request automatically."""
+
+
+class DailyConflict(Conflict):
+    """An already verified daily row changed while checking derived data."""
+
+
+class ScopeConflict(Conflict):
+    """Do not write even an error flag to a different installation."""
+
+
+def reread(label, check):
+    """Only re-run read-only checks. A conflict or malformed input is never retried as a write."""
+    for attempt, delay in enumerate((0, 2, 5, 10), 1):
+        if delay and not retry_budget.wait(delay):
+            break
+        outer = getattr(retry_budget.local, "retrying", False)
+        retry_budget.local.retrying = outer or attempt > 1
+        try:
+            result = check()
+        except Unconfirmed:
+            result = None
+        finally:
+            retry_budget.local.retrying = outer
+        if result is not None:
+            if attempt > 1:
+                log_info(f"{label} recovered attempt={attempt}/4")
+            return result
+        log_warning(f"{label} not visible attempt={attempt}/4")
+    raise Unconfirmed(f"{label} not confirmed within retry budget.")
+
+
 def send_http_request(
     method: str,
     url: str,
@@ -332,49 +408,58 @@ def send_http_request(
     json_body: Optional[dict[str, Any]] = None,
     query_param: Optional[dict[str, Any]] = None,
 ) -> RequestResult:
-    """Send an HTTP request with small retry handling and no uncaught exception."""
-
-    # A page creation may already be committed even if its response times out.
-    creating = method == "POST" and url == "https://api.notion.com/v1/pages"
-    for attempt_index in range(1, MAX_RETRY_COUNT + 1):
+    read = method == "GET" or url.endswith("/query")
+    host = url.split("/", 3)[2]
+    for attempt in range(1, MAX_RETRY_COUNT + 1):
+        if host in retry_budget.blocked_hosts:
+            raise RateLimited("Service already throttled in this run.")
+        timeout = REQUEST_TIMEOUT_SECONDS
+        charge = attempt > 1 or getattr(retry_budget.local, "retrying", False)
+        if charge:
+            timeout = min(timeout, retry_budget.seconds)
+            if timeout < 1 or not retry_budget.reserve(timeout):
+                return RequestResult(False, {}, None, "Retry budget exhausted")
+        started = time.monotonic()
         try:
             response = requests.request(
-                method=method,
-                url=url,
-                headers=headers,
-                json=json_body,
-                params=query_param,
-                timeout=REQUEST_TIMEOUT_SECONDS,
+                method=method, url=url, headers=headers, json=json_body, params=query_param,
+                timeout=timeout, allow_redirects=False,
             )
         except requests.RequestException as error:
-            if not creating and attempt_index < MAX_RETRY_COUNT:
-                time.sleep(attempt_index)
+            if read and attempt < MAX_RETRY_COUNT and retry_budget.wait(attempt):
                 continue
             return RequestResult(False, {}, None, type(error).__name__)
+        finally:
+            if charge:
+                retry_budget.reserve(-max(0, timeout - (time.monotonic() - started)))
 
-        if creating and response.status_code == 503:
-            try:
-                saved_id = response.json().get("additional_data", {}).get("committed_resource_id")
-            except (ValueError, AttributeError):
-                saved_id = None
-            if saved_id:
-                return send_http_request("GET", f"{url}/{saved_id}", headers=headers)
-        if (response.status_code in RETRY_STATUS_CODE_SET and attempt_index < MAX_RETRY_COUNT
-                and (not creating or response.status_code == 429)):
-            retry_after_text = response.headers.get("Retry-After")
-            retry_after_seconds = parse_retry_after(retry_after_text, attempt_index)
-            time.sleep(retry_after_seconds)
-            continue
-
-        if response.status_code < 200 or response.status_code >= 300:
-            return RequestResult(False, {}, response.status_code, response.text)
-
+        status = response.status_code
         try:
-            return RequestResult(True, response.json(), response.status_code, "")
-        except ValueError as error:
-            return RequestResult(False, {}, response.status_code, f"Invalid JSON response: {error}")
-
-    return RequestResult(False, {}, None, "Request retry loop ended unexpectedly.")
+            data = response.json()
+        except ValueError:
+            data = None
+        if 200 <= status < 300:
+            if isinstance(data, dict):
+                return RequestResult(True, data, status, "")
+            return RequestResult(False, {}, status, "Invalid response")
+        details = data.get("additional_data") if isinstance(data, dict) else None
+        details = details if isinstance(details, dict) else {}
+        saved_id = details.get("committed_resource_id")
+        if status == 503 and method == "POST" and url.endswith("/pages") and saved_id:
+            # Never lose a returned ID, even when the GET is still stale.
+            saved = send_http_request("GET", f"{url}/{saved_id}", headers=headers)
+            if saved.ok and saved.data.get("id") == saved_id:
+                return saved
+            return RequestResult(True, {"id": saved_id}, status, "")
+        limited = status == 429 and details.get("rate_limit_reason") != "public_api_request_blocked"
+        if attempt < MAX_RETRY_COUNT and (limited or (read and status in RETRY_STATUS_CODE_SET - {429})):
+            wait = parse_retry_after(response.headers.get("Retry-After"), attempt)
+            if retry_budget.wait(wait):
+                continue
+        if status in (429, 529):
+            retry_budget.blocked_hosts.add(host)
+            raise RateLimited("Service throttled. No further requests to this endpoint in this run.")
+        return RequestResult(False, {}, status, response.text if status == 400 else "HTTP failure")
 
 
 def parse_retry_after(retry_after_text: Optional[str], fallback_seconds: int) -> int:
@@ -402,14 +487,14 @@ def get_achievement_request_interval_seconds() -> float:
         interval_seconds = float(interval_text)
     except ValueError:
         log_warning(
-            f"Invalid {ACHIEVEMENT_REQUEST_INTERVAL_ENV_NAME}={interval_text}. "
+            f"Invalid {ACHIEVEMENT_REQUEST_INTERVAL_ENV_NAME}. "
             f"Using default {DEFAULT_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS} seconds."
         )
         return DEFAULT_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS
 
     if interval_seconds < 0:
         log_warning(
-            f"Invalid {ACHIEVEMENT_REQUEST_INTERVAL_ENV_NAME}={interval_text}. "
+            f"Invalid {ACHIEVEMENT_REQUEST_INTERVAL_ENV_NAME}. "
             f"Using default {DEFAULT_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS} seconds."
         )
         return DEFAULT_ACHIEVEMENT_REQUEST_INTERVAL_SECONDS
@@ -428,14 +513,14 @@ def get_achievement_max_worker_count() -> int:
         worker_count = int(worker_text)
     except ValueError:
         log_warning(
-            f"Invalid {ACHIEVEMENT_MAX_WORKER_ENV_NAME}={worker_text}. "
+            f"Invalid {ACHIEVEMENT_MAX_WORKER_ENV_NAME}. "
             f"Using default {DEFAULT_ACHIEVEMENT_MAX_WORKER_COUNT}."
         )
         return DEFAULT_ACHIEVEMENT_MAX_WORKER_COUNT
 
     if worker_count <= 0:
         log_warning(
-            f"Invalid {ACHIEVEMENT_MAX_WORKER_ENV_NAME}={worker_text}. "
+            f"Invalid {ACHIEVEMENT_MAX_WORKER_ENV_NAME}. "
             f"Using default {DEFAULT_ACHIEVEMENT_MAX_WORKER_COUNT}."
         )
         return DEFAULT_ACHIEVEMENT_MAX_WORKER_COUNT
@@ -486,7 +571,10 @@ def ensure_header_image_url(steam_game: SteamGame, current_header_image_url: Opt
     if current_header_image_url:
         return
 
-    steam_game.header_image_url = fetch_header_image_url_from_steam_store(steam_game)
+    try:
+        steam_game.header_image_url = fetch_header_image_url_from_steam_store(steam_game)
+    except RateLimited:
+        log_warning("Steam store throttled. Cover unchanged.")
 
 
 def fetch_header_image_url_from_steam_store(steam_game: SteamGame) -> Optional[str]:
@@ -498,23 +586,23 @@ def fetch_header_image_url_from_steam_store(steam_game: SteamGame) -> Optional[s
     if not result.ok:
         log_warning(
             "Failed to fetch Steam store header image. "
-            f"{build_game_context(steam_game)}, status={result.status_code}, reason={result.error_message}"
+            f"status={result.status_code}"
         )
         return fetch_fallback_header_image_url(steam_game)
 
     app_data = result.data.get(str(steam_game.app_id))
     if not isinstance(app_data, dict):
-        log_warning(f"Steam store response has no app data. {build_game_context(steam_game)}")
+        log_warning("Steam store response has no app data.")
         return fetch_fallback_header_image_url(steam_game)
 
     data = app_data.get("data")
     if not isinstance(data, dict):
-        log_warning(f"Steam store response has no data object. {build_game_context(steam_game)}")
+        log_warning("Steam store response has no data object.")
         return fetch_fallback_header_image_url(steam_game)
 
     header_image_url = data.get("header_image")
     if not header_image_url:
-        log_warning(f"Steam store response has no header_image field. {build_game_context(steam_game)}")
+        log_warning("Steam store response has no header_image field.")
         return fetch_fallback_header_image_url(steam_game)
 
     return str(header_image_url)
@@ -527,7 +615,7 @@ def fetch_fallback_header_image_url(steam_game: SteamGame) -> Optional[str]:
     if is_image_url_available(fallback_url):
         return fallback_url
 
-    log_warning(f"Fallback Steam header image URL is not available. {build_game_context(steam_game)}")
+    log_warning("Fallback Steam header image URL is not available.")
     return None
 
 
@@ -559,106 +647,71 @@ def send_image_probe_request(method: str, image_url: str) -> Optional[bool]:
     return content_type.lower().startswith("image/")
 
 
-def fetch_steam_game_list(config: Config) -> Optional[list[SteamGame]]:
-    """Fetch and merge owned games and recently played games."""
+def fetch_steam_game_list(config: Config, *, initial=False, games=None, previous_count=0):
+    owned = reread("Steam owned library", lambda: fetch_owned_steam_game_list(config))
+    try:
+        recent = reread("Steam recent library", lambda: fetch_recent_steam_game_list(config))
+    except (Unconfirmed, RateLimited):
+        if initial:
+            raise
+        recent = None
+    if recent is None:
+        log_warning("Recent games unavailable. Preserving all recent activity.")
+        for game in owned:
+            old = (games or {}).get(game.app_id)
+            if old:
+                game.recent_played = old.recent_played
+                game.recent_played_time_minutes = old.recent_played_time_minutes
+        merged = owned
+    else:
+        merged, _ = merge_steam_game_list(owned, recent)
+    # A large drop can be genuine (family sharing). Require a second consistent snapshot.
+    if previous_count - len(merged) >= max(10, previous_count // 4):
+        check = fetch_owned_steam_game_list(config)
+        if check is None or {g.app_id for g in check} != {g.app_id for g in owned}:
+            raise Unconfirmed("Steam library size changed unexpectedly.")
+        log_warning("Steam library size decreased. Confirmed owned list, keeping extra Notion pages.")
+    log_info(f"Steam games owned={len(owned)} merged={len(merged)}")
+    return merged, recent is not None
 
-    owned_game_list = fetch_owned_steam_game_list(config)
-    recent_game_list = fetch_recent_steam_game_list(config)
 
-    if owned_game_list is None and recent_game_list is None:
-        log_error(
-            "Failed to fetch Steam games from both GetOwnedGames and GetRecentlyPlayedGames. "
-            "Check STEAM_API_KEY, STEAM_ID64, network access, and Steam profile privacy."
-        )
-        return None
+def fetch_owned_steam_game_list(config):
+    return fetch_steam_games(config, "GetOwnedGames", include_appinfo="true", include_played_free_games="true")
 
-    if owned_game_list is None:
-        log_warning("GetOwnedGames failed. Continuing with GetRecentlyPlayedGames result only.")
-        owned_game_list = []
 
-    if recent_game_list is None:
-        log_warning("GetRecentlyPlayedGames failed. Continuing with GetOwnedGames result only.")
-        recent_game_list = []
+def fetch_recent_steam_game_list(config):
+    return fetch_steam_games(config, "GetRecentlyPlayedGames")
 
-    merged_game_list, recent_added_count = merge_steam_game_list(owned_game_list, recent_game_list)
-    log_info(
-        "Fetched Steam games. "
-        f"owned_count={len(owned_game_list)}, "
-        f"recent_count={len(recent_game_list)}, "
-        f"recent_added_count={recent_added_count}, "
-        f"merged_count={len(merged_game_list)}"
+
+def fetch_steam_games(config, endpoint, **options):
+    recent = endpoint == "GetRecentlyPlayedGames"
+    result = send_http_request(
+        "GET", f"https://api.steampowered.com/IPlayerService/{endpoint}/v1/",
+        query_param={"key": config.steam_api_key, "steamid": config.steam_id64, "format": "json", **options},
     )
-    return merged_game_list
-
-
-def fetch_owned_steam_game_list(config: Config) -> Optional[list[SteamGame]]:
-    """Fetch owned games for the configured Steam user."""
-
-    url = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
-    query_param = {
-        "key": config.steam_api_key,
-        "steamid": config.steam_id64,
-        "include_appinfo": "true",
-        "include_played_free_games": "true",
-        "format": "json",
-    }
-    result = send_http_request("GET", url, query_param=query_param)
-
-    if not result.ok:
-        log_error(
-            "Failed to fetch Steam owned games. "
-            f"status={result.status_code}, reason={result.error_message}. "
-            "Check STEAM_API_KEY, STEAM_ID64, network access, and Steam profile privacy."
-        )
+    data = result.data.get("response") if result.ok else None
+    if not isinstance(data, dict):
         return None
-
-    raw_game_list = result.data.get("response", {}).get("games", [])
-    return parse_steam_game_list(raw_game_list, "GetOwnedGames", 0)
-
-
-def fetch_recent_steam_game_list(config: Config) -> Optional[list[SteamGame]]:
-    """Fetch recently played games for the configured Steam user."""
-
-    url = "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v1/"
-    query_param = {
-        "key": config.steam_api_key,
-        "steamid": config.steam_id64,
-        "format": "json",
-    }
-    result = send_http_request("GET", url, query_param=query_param)
-
-    if not result.ok:
-        log_error(
-            "Failed to fetch Steam recently played games. "
-            f"status={result.status_code}, reason={result.error_message}. "
-            "Check STEAM_API_KEY, STEAM_ID64, network access, and Steam profile privacy."
-        )
+    count = data.get("total_count" if recent else "game_count")
+    rows = data.get("games", [] if recent and count == 0 else None)
+    if (type(count) is not int or not isinstance(rows, list) or count != len(rows)
+            or (not recent and not rows)):
         return None
-
-    raw_game_list = result.data.get("response", {}).get("games", [])
-    return parse_steam_game_list(raw_game_list, "GetRecentlyPlayedGames", 1)
-
-
-def parse_steam_game_list(raw_game_list: Any, source_name: str, recent_played: int) -> list[SteamGame]:
-    """Parse raw Steam game objects from one Steam API response."""
-
-    steam_game_list: list[SteamGame] = []
-    if not isinstance(raw_game_list, list):
-        log_warning(f"{source_name} returned invalid games field. Treating it as empty.")
-        return steam_game_list
-
-    for raw_game in raw_game_list:
-        if not isinstance(raw_game, dict):
-            log_warning(f"Skipped malformed Steam game entry from {source_name}: {raw_game}")
-            continue
-
-        steam_game = parse_steam_game(raw_game, recent_played)
-        if steam_game is None:
-            log_warning(f"Skipped malformed Steam game entry from {source_name}: {raw_game}")
-            continue
-        steam_game_list.append(steam_game)
-
-    return steam_game_list
+    games = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        app_id = row.get("appid")
+        minutes = row.get("playtime_forever")
+        if (type(app_id) is not int or app_id <= 0 or app_id in seen
+                or type(minutes) is not int or minutes < 0):
+            return None
+        if recent and (type(row.get("playtime_2weeks")) is not int or row["playtime_2weeks"] < 0):
+            return None
+        seen.add(app_id)
+        games.append(parse_steam_game(row, int(recent)))
+    return games
 
 
 def merge_steam_game_list(
@@ -693,12 +746,9 @@ def merge_steam_game_list(
 def parse_steam_game(raw_game: dict[str, Any], recent_played: int) -> Optional[SteamGame]:
     """Convert one Steam API game object to a SteamGame."""
 
-    app_id = safe_int(raw_game.get("appid"))
-    if app_id is None:
-        return None
-
-    total_playtime_minutes = safe_int(raw_game.get("playtime_forever")) or 0
-    recent_played_time_minutes = safe_int(raw_game.get("playtime_2weeks")) if recent_played else None
+    app_id = raw_game["appid"]
+    total_playtime_minutes = raw_game["playtime_forever"]
+    recent_played_time_minutes = raw_game.get("playtime_2weeks") if recent_played else None
     raw_name = raw_game.get("name")
     name = str(raw_name).strip() if raw_name else f"Unknown Game {app_id}"
     raw_icon_hash = raw_game.get("img_icon_url")
@@ -754,19 +804,13 @@ def update_game_achievement_info_list(config: Config, steam_game_list: list[Stea
 
             try:
                 achievement_info = future.result()
-            except Exception as error:
-                log_warning(f"Unexpected achievement worker error. {build_game_context(steam_game)}, reason={error}")
+            except Exception:
+                log_warning("Achievement request failed. Existing values retained.")
                 continue
 
             steam_game.achievement_info = achievement_info
-            if steam_game.achievement_info is not None:
-                log_info(
-                    "Fetched achievement info. "
-                    f"{build_game_context(steam_game)}, "
-                    f"achieved={steam_game.achievement_info.achieved_achievement}, "
-                    f"total={steam_game.achievement_info.total_achievement}, "
-                    f"progress={completed_count}/{total_game_count}"
-                )
+            if completed_count % 100 == 0 or completed_count == total_game_count:
+                log_info(f"Achievement progress={completed_count}/{total_game_count}")
 
 
 def fetch_game_achievement_info_with_rate_limit(
@@ -795,51 +839,21 @@ def fetch_game_achievement_info(config: Config, steam_game: SteamGame) -> Option
     if not result.ok:
         log_warning(
             "Failed to fetch Steam achievements. "
-            f"{build_game_context(steam_game)}, status={result.status_code}, reason={result.error_message}"
+            f"status={result.status_code}"
         )
         return None
 
     player_stats = result.data.get("playerstats")
-    if not isinstance(player_stats, dict):
-        log_warning(f"Steam achievement response has no playerstats object. {build_game_context(steam_game)}")
+    if not isinstance(player_stats, dict) or player_stats.get("success") is not True:
+        log_warning("No confirmed achievement data. Existing values retained.")
         return None
-
-    if player_stats.get("success") is False:
-        log_warning(
-            "Steam achievement response reported success=false. "
-            f"{build_game_context(steam_game)}, reason={player_stats.get('error')}"
-        )
+    achievements = player_stats.get("achievements")
+    if not isinstance(achievements, list) or any(
+        not isinstance(item, dict) or type(item.get("achieved")) is not int or item["achieved"] not in (0, 1) for item in achievements
+    ):
+        log_warning("Malformed achievement list. Existing values retained.")
         return None
-
-    achievement_list = player_stats.get("achievements")
-    if achievement_list is None:
-        return AchievementInfo(total_achievement=0, achieved_achievement=0)
-
-    if not isinstance(achievement_list, list):
-        log_warning(f"Steam achievement response has invalid achievements field. {build_game_context(steam_game)}")
-        return None
-
-    achieved_achievement = 0
-    for achievement in achievement_list:
-        if not isinstance(achievement, dict):
-            continue
-        achieved_value = achievement.get("achieved")
-        if achieved_value is True or achieved_value == 1:
-            achieved_achievement += 1
-
-    return AchievementInfo(
-        total_achievement=len(achievement_list),
-        achieved_achievement=achieved_achievement,
-    )
-
-
-def safe_int(value: Any) -> Optional[int]:
-    """Convert a value to int when possible."""
-
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return AchievementInfo(len(achievements), sum(item["achieved"] for item in achievements))
 
 
 def read_pages(config, url, body=None):
@@ -856,33 +870,16 @@ def read_pages(config, url, body=None):
         else:
             result = notion_request(config, "POST", url, json_body={**body, **params})
         if not result.ok:
-            raise RuntimeError(f"Notion query failed (HTTP {result.status_code}).")
-        data = result.data
-        rows = data.get("results")
-        if (not isinstance(rows, list) or not isinstance(data.get("has_more"), bool)
-                or (data.get("request_status") or {}).get("type") == "incomplete"):
-            raise ValueError("Incomplete Notion query. No empty-table fallback.")
+            raise Unconfirmed(f"Notion query failed (HTTP {result.status_code}).")
+        rows, cursor = notion_tools.validate_query_page(result.data, seen)
         pages.extend(rows)
-        cursor = data.get("next_cursor")
-        if not data["has_more"]:
-            if cursor is not None:
-                raise ValueError("Unexpected cursor on final Notion page.")
+        if not cursor:
             return pages
-        if not isinstance(cursor, str) or not cursor or cursor in seen:
-            raise ValueError("Invalid Notion pagination cursor.")
-        seen.add(cursor)
 
 
 def query_all_notion_pages(config, data_source_id, filters=None):
     url = f"https://api.notion.com/v1/data_sources/{data_source_id}/query"
     return read_pages(config, url, {"filter": filters} if filters else {})
-
-
-def query_summary_page_list(config, period_text, period_type):
-    return query_all_notion_pages(config, config.notion_summary_data_source_id, {"and": [
-        {"property": "Period", "title": {"equals": period_text}},
-        {"property": "Type", "select": {"equals": period_type}},
-    ]})
 
 
 def load_sync_log_state(config):
@@ -892,46 +889,71 @@ def load_sync_log_state(config):
     pending = []
     for page in pages:
         props = page["properties"]
-        index = int(get_notion_title(props, SYNC_LOG_INDEX_PROPERTY_NAME) or "0")
-        if index <= 0 or index in indexes:
-            raise ValueError("Invalid or duplicate Index in the sync log. Check the table before retrying.")
+        title = get_notion_title(props, SYNC_LOG_INDEX_PROPERTY_NAME) or ""
+        index = int(title) if title.isdecimal() else 0
+        if index <= 0 or index in indexes or not page.get("id"):
+            raise Conflict("Invalid or duplicate Index in the sync log. Check the table before retrying.")
         indexes.add(index)
         status = get_notion_select_name(props, SYNC_LOG_STATUS_PROPERTY_NAME)
         if status not in (SYNC_STATUS_RUNNING, SYNC_STATUS_SUCCESS, "CompletedWithErrors"):
-            raise ValueError(f"Unknown sync status for Index {index}.")
+            raise Conflict(f"Unknown sync status for Index {index}.")
+        mode = get_notion_select_name(props, SYNC_LOG_MODE_PROPERTY_NAME)
+        errors = get_optional_notion_int(props, SYNC_LOG_ERROR_NUM_PROPERTY_NAME) or 0
         if status == SYNC_STATUS_RUNNING:
             pending.append(index)
+        elif status == SYNC_STATUS_SUCCESS:
+            # Old logs and ordinary same-day refreshes can legitimately have no body.
+            has_body = page.get("has_children")
+            if has_body is not False or errors:
+                state.completed.append((index, page["id"], mode, errors, has_body))
         if index > state.latest_index:
-            state = SyncLogState(
-                index,
-                get_notion_datetime(props, SYNC_LOG_DATETIME_PROPERTY_NAME),
-                page["id"] if status == SYNC_STATUS_RUNNING else None,
-                get_notion_select_name(props, SYNC_LOG_MODE_PROPERTY_NAME),
-            )
+            state.latest_index = index
+            state.last_update_datetime = get_notion_datetime(props, SYNC_LOG_DATETIME_PROPERTY_NAME)
+            state.latest_page_id = page["id"]
+            state.status, state.mode, state.error_count = status, mode, errors
+            state.steam_count = get_optional_notion_int(props, SYNC_LOG_STEAM_GAME_NUM_PROPERTY_NAME) or 0
+            before = get_optional_notion_int(props, SYNC_LOG_NOTION_GAME_NUM_PROPERTY_NAME) or 0
+            created = get_optional_notion_int(props, SYNC_LOG_CREATED_GAME_NUM_PROPERTY_NAME) or 0
+            state.game_count = before + created
     if pages and state.last_update_datetime is None:
-        raise ValueError("Latest sync log has no valid DateTime.")
-    if pending and pending != [state.latest_index]:
-        raise ValueError("Multiple or out-of-order pending plans. Reconcile the log before continuing.")
+        raise Conflict("Latest sync log has no valid DateTime.")
+    if pending:
+        if pending != [state.latest_index]:
+            raise Conflict("Multiple or out-of-order pending plans. Reconcile the log before continuing.")
+        state.pending_page_id = state.latest_page_id
     return state
 
 
-def load_games(config):
+def load_games(config, expected_by_page=None):
     rows = query_all_notion_pages(config, config.notion_game_data_source_id)
+    return parse_game_rows(config, rows, expected_by_page)
+
+
+def parse_game_rows(config, rows, expected_by_page=None):
+    try:
+        rows = notion_tools.steam_game_rows(rows, expected_by_page)
+    except ValueError as error:
+        raise Conflict(str(error)) from error
     stats = SyncStats()
     games = build_notion_game_page_index(rows, stats)
     if stats.error_count or len(games) != len(rows):
-        raise ValueError("Invalid or duplicate game page. Aborting before writing.")
-    # Notion truncates inline relation lists. Never replace a long relation with its first page.
-    for row in rows:
-        props = row["properties"]
-        for key, attr in ((MONTH_SUMMARY_RELATION_PROPERTY_NAME, "month_summary_page_id_list"),
-                          (YEAR_SUMMARY_RELATION_PROPERTY_NAME, "year_summary_page_id_list")):
-            prop = props.get(key, {})
-            if prop.get("has_more"):
-                url = f"https://api.notion.com/v1/pages/{row['id']}/properties/{prop['id']}"
-                ids = [item["relation"]["id"] for item in read_pages(config, url)]
-                setattr(games[int(get_notion_number(props, "AppID"))], attr, ids)
+        raise Conflict("Invalid or duplicate game page. Aborting before writing.")
     return games
+
+
+def complete_game_links(config, game):
+    # Long relations may be truncated in the page response. Only affected games need extra reads.
+    for attr, prop_id in game.pending_links.items():
+        if not prop_id:
+            raise ValueError("Game summary links cannot be verified.")
+        url = f"https://api.notion.com/v1/pages/{game.page_id}/properties/{prop_id}"
+        items = read_pages(config, url)
+        links = {"all": {"relation": [item["relation"] for item in items]}}
+        ids = get_notion_relation_id_list(links, "all")
+        if not ids or not set(getattr(game, attr)).issubset(ids):
+            raise ValueError("Incomplete game summary links.")
+        setattr(game, attr, ids)
+    game.pending_links.clear()
 
 
 def build_notion_game_page_index(page_list: list[dict[str, Any]], stats: SyncStats) -> dict[int, NotionGamePage]:
@@ -942,19 +964,12 @@ def build_notion_game_page_index(page_list: list[dict[str, Any]], stats: SyncSta
     for page in page_list:
         notion_game_page = parse_notion_game_page(page)
         if notion_game_page is None:
-            page_id = str(page.get("id", "unknown"))
-            log_warning(f"Skipped Notion game page without valid AppID. page_id={page_id}")
+            log_warning("Invalid game row.")
             continue
 
         if notion_game_page.app_id in page_index:
             stats.error_count += 1
-            log_error(
-                "Duplicate AppID found in Notion game table. "
-                f"app_id={notion_game_page.app_id}, "
-                f"kept_page_id={page_index[notion_game_page.app_id].page_id}, "
-                f"ignored_page_id={notion_game_page.page_id}. "
-                "Please merge duplicate rows manually."
-            )
+            log_error("Duplicate game AppID. Check the game table.")
             continue
 
         page_index[notion_game_page.app_id] = notion_game_page
@@ -967,14 +982,16 @@ def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
 
     property_map = page.get("properties", {})
     app_id = get_notion_number(property_map, "AppID")
-    if app_id is None:
+    if app_id is None or not app_id.is_integer() or app_id <= 0 or not page.get("id"):
         return None
-
-    return NotionGamePage(
+    minutes = get_notion_number(property_map, "TotalPlaytimeMinutes")
+    if minutes is not None and (minutes < 0 or not minutes.is_integer()):
+        raise Conflict("Invalid game baseline.")
+    game = NotionGamePage(
         page_id=str(page.get("id", "")),
         app_id=int(app_id),
         name=get_notion_title(property_map, "Name") or f"Unknown Game {int(app_id)}",
-        total_playtime_minutes=int(get_notion_number(property_map, "TotalPlaytimeMinutes") or 0),
+        total_playtime_minutes=int(minutes) if minutes is not None else None,
         store_url=get_notion_url(property_map, "StoreUrl"),
         total_achievement=get_optional_notion_int(property_map, "TotalAchievement"),
         achieved_achievement=get_optional_notion_int(property_map, "AchievedAchievement"),
@@ -986,8 +1003,8 @@ def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
             property_map,
             RECENT_PLAYED_TIME_MINUTES_PROPERTY_NAME,
         ),
-        month_summary_page_id_list=get_notion_relation_id_list(property_map, MONTH_SUMMARY_RELATION_PROPERTY_NAME),
-        year_summary_page_id_list=get_notion_relation_id_list(property_map, YEAR_SUMMARY_RELATION_PROPERTY_NAME),
+        month_summary_page_id_list=[],
+        year_summary_page_id_list=[],
         played_year_name_list=get_notion_multi_select_name_list(property_map, PLAYED_YEAR_PROPERTY_NAME),
         played_month_name_list=get_notion_multi_select_name_list(property_map, PLAYED_MONTH_PROPERTY_NAME),
         buy_year=get_notion_formula_year_text(property_map, BUY_YEAR_PROPERTY_NAME),
@@ -997,6 +1014,27 @@ def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
         full_achievement_year=get_notion_formula_year_text(property_map, FULL_ACHIEVEMENT_YEAR_PROPERTY_NAME),
         full_achievement_month=get_notion_formula_month_text(property_map, FULL_ACHIEVEMENT_MONTH_PROPERTY_NAME),
     )
+    for key, attr in ((MONTH_SUMMARY_RELATION_PROPERTY_NAME, "month_summary_page_id_list"),
+                      (YEAR_SUMMARY_RELATION_PROPERTY_NAME, "year_summary_page_id_list")):
+        prop = property_map.get(key, {})
+        try:
+            if prop.get("has_more"):
+                game.pending_links[attr] = prop.get("id")
+                prop = {**prop, "has_more": False}
+            setattr(game, attr, get_notion_relation_id_list({key: prop}, key))
+        except (AttributeError, ValueError):
+            game.pending_links[attr] = None
+    for prop, value in (
+        (BUY_YEAR_PROPERTY_NAME, game.buy_year), (BUY_MONTH_PROPERTY_NAME, game.buy_month),
+        (COMPLETE_YEAR_PROPERTY_NAME, game.complete_year), (COMPLETE_MONTH_PROPERTY_NAME, game.complete_month),
+        (FULL_ACHIEVEMENT_YEAR_PROPERTY_NAME, game.full_achievement_year),
+        (FULL_ACHIEVEMENT_MONTH_PROPERTY_NAME, game.full_achievement_month),
+    ):
+        formula = property_map.get(prop, {}).get("formula") or {}
+        kind = formula.get("type") if isinstance(formula, dict) else None
+        if kind not in ("number", "string") or (formula.get(kind) not in ("", None) and not value):
+            game.invalid_formulas.add(prop)
+    return game
 
 
 def get_notion_title(property_map: dict[str, Any], property_name: str) -> Optional[str]:
@@ -1123,7 +1161,7 @@ def get_notion_formula_value_text(property_map: dict[str, Any], property_name: s
 
     log_warning(
         "Unsupported Notion formula result type for summary field. "
-        f"property_name={property_name}, formula_type={formula_type}"
+        f"property_name={property_name}"
     )
     return None
 
@@ -1137,7 +1175,7 @@ def normalize_formula_year_text(value_text: str, property_name: str) -> Optional
 
     log_warning(
         "Skipped invalid formula year value. "
-        f"property_name={property_name}, value={value_text}. Expected YYYY."
+        f"property_name={property_name}. Expected YYYY."
     )
     return None
 
@@ -1156,7 +1194,7 @@ def normalize_formula_month_text(value_text: str, property_name: str) -> Optiona
 
     log_warning(
         "Skipped invalid formula month value. "
-        f"property_name={property_name}, value={value_text}. Expected YYYY-MM or YYYYMM."
+        f"property_name={property_name}. Expected YYYY-MM or YYYYMM."
     )
     return None
 
@@ -1165,7 +1203,7 @@ def get_notion_number(property_map: dict[str, Any], property_name: str) -> Optio
     """Read a Notion number property."""
 
     number_value = property_map.get(property_name, {}).get("number")
-    if isinstance(number_value, (int, float)):
+    if type(number_value) in (int, float):
         return float(number_value)
     return None
 
@@ -1201,24 +1239,6 @@ def get_notion_select_name(property_map: dict[str, Any], property_name: str) -> 
     return select_name if select_name else None
 
 
-def get_notion_relation_id_list(property_map: dict[str, Any], property_name: str) -> list[str]:
-    """Read Notion relation page ids."""
-
-    relation_list = property_map.get(property_name, {}).get("relation", [])
-    if not isinstance(relation_list, list):
-        return []
-
-    page_id_list: list[str] = []
-    for relation_item in relation_list:
-        if not isinstance(relation_item, dict):
-            continue
-        page_id = relation_item.get("id")
-        if isinstance(page_id, str) and page_id:
-            page_id_list.append(page_id)
-
-    return page_id_list
-
-
 def get_notion_multi_select_name_list(property_map: dict[str, Any], property_name: str) -> list[str]:
     """Read Notion multi-select option names."""
 
@@ -1247,7 +1267,7 @@ def parse_period_stat_page(page: dict[str, Any]) -> Optional[PeriodStat]:
 
     property_map = page.get("properties", {})
     if not isinstance(property_map, dict):
-        log_warning(f"Skipped period statistic page without valid properties. page_id={page_id}")
+        log_warning("Skipped period statistic page without valid properties.")
         return None
 
     return PeriodStat(
@@ -1473,7 +1493,7 @@ def create_notion_page(
             log_warning(
                 "Failed to create Notion page with default template. "
                 f"Retrying without template. context={context}, "
-                f"status={last_result.status_code}, reason={last_result.error_message}"
+                f"status={last_result.status_code}"
             )
             fallback_body = build_create_page_body(parent, property_map, cover_url, icon_url, use_default_template=False)
             last_result = notion_request(
@@ -1496,7 +1516,7 @@ def create_notion_page(
 
     log_error(
         f"Failed to create Notion page. context={context}, "
-        f"status={last_result.status_code}, reason={last_result.error_message}"
+        f"status={last_result.status_code}"
     )
     return None
 
@@ -1553,12 +1573,12 @@ def update_notion_page(
 
     result = notion_request(config, "PATCH", url, json_body=body)
 
-    if result.ok:
+    if result.ok and result.data.get("id") == page_id:
         return True
 
     log_error(
-        f"Failed to update Notion page. context={context}, page_id={page_id}, "
-        f"status={result.status_code}, reason={result.error_message}"
+        f"Failed to update Notion page. context={context}, "
+        f"status={result.status_code}"
     )
     return False
 
@@ -1627,26 +1647,9 @@ def game_page_needs_update(
     )
 
 
-def get_new_game_unrecord_playtime_minutes(
-    steam_game: SteamGame,
-    include_playtime: bool,
-    create_playtime_records: bool,
-    is_initial_sync: bool,
-) -> Optional[int]:
-    """Return UnrecordPlaytimeMinutes for a newly created game row."""
-
-    if is_initial_sync:
-        return steam_game.total_playtime_minutes
-
-    if not include_playtime:
-        return None
-
-    if not create_playtime_records:
-        return steam_game.total_playtime_minutes
-
-    if steam_game.total_playtime_minutes > NEW_GAME_UNRECORDED_PLAYTIME_THRESHOLD_MINUTES:
-        return steam_game.total_playtime_minutes
-
+def get_new_game_unrecord_playtime_minutes(game: SteamGame, initial: bool) -> int:
+    if initial or game.total_playtime_minutes > NEW_GAME_UNRECORDED_PLAYTIME_THRESHOLD_MINUTES:
+        return game.total_playtime_minutes
     return 0
 
 
@@ -1678,113 +1681,154 @@ def build_period_payload_list(steam_game: SteamGame, record_date_value: date) ->
     ]
 
 
-def ensure_summary_page(config: Config, period_payload: PeriodPayload) -> Optional[str]:
-    """Find or create a summary page for one period."""
+def ensure_summary_page(config, payload, uncertain, linked=()):
+    # Check ALL pages for this Period before considering Type. A mislabeled original
+    # may still own all its backlinks and notes.
+    text = payload.period_text
+    def lookup():
+        row = query_one(config, config.notion_summary_data_source_id,
+                        {"property": "Period", "title": {"equals": text}})
+        if row and parse_summary_page_key(row) != (payload.period_type, text):
+            raise ValueError("Invalid summary Type.")
+        return row
 
-    if not config.notion_summary_data_source_id:
-        log_error(
-            "Missing NOTION_SUMMARY_DATA_SOURCE_ID. "
-            f"Summary sync is skipped for period={period_payload.period_text}, type={period_payload.period_type}."
-        )
-        return None
-
-    page_list = query_summary_page_list(config, period_payload.period_text, period_payload.period_type)
-    if page_list is None:
-        return None
-
-    if len(page_list) > 1:
-        log_error(
-            "Duplicate summary period found in summary data source. "
-            f"period={period_payload.period_text}, type={period_payload.period_type}. "
-            "Please merge duplicate rows manually."
-        )
-        return None
-
-    if len(page_list) == 1:
-        page_id = page_list[0].get("id")
-        if isinstance(page_id, str) and page_id:
-            return page_id
-        log_warning(
-            "Skipped summary page without page id. "
-            f"period={period_payload.period_text}, type={period_payload.period_type}"
-        )
-        return None
-
-    return create_summary_page(config, period_payload)
-
-
-def create_summary_page(config: Config, period_payload: PeriodPayload) -> Optional[str]:
-    """Create one monthly or yearly summary page."""
-
-    context = f"summary_period={period_payload.period_text}, type={period_payload.period_type}"
-    return create_notion_page(
-        config,
-        config.notion_summary_data_source_id,
-        build_summary_properties(period_payload),
-        context,
-    )
+    key = "summary:" + text
+    row = lookup()
+    if row:
+        uncertain.discard(key)
+        return row["id"]
+    # Confirm a miss independently before POST. A linked summary is never recreated.
+    index, blocked = summary_index(config)
+    if text in blocked:
+        raise ValueError("Summary identity conflict.")
+    existing = index.get((payload.period_type, text))
+    if existing:
+        uncertain.discard(key)
+        return existing.page_id
+    if key not in uncertain and not linked:
+        uncertain.add(key)
+        created = create_notion_page(config, config.notion_summary_data_source_id,
+                                     build_summary_properties(payload), "summary")
+    else:
+        created = None
+    row = reread("SUMMARY_CREATE", lookup)
+    if created and created != row["id"]:
+        raise ValueError("Conflicting summary page.")
+    uncertain.discard(key)
+    return row["id"]
 
 
 def build_summary_properties(period_payload: PeriodPayload) -> dict[str, Any]:
-    """Build Notion properties for one summary row."""
-
     return {
         "Period": build_title_property(period_payload.period_text),
         "Type": build_select_property(period_payload.period_type),
     }
 
 
-def sync_summary_count_fields(config, games, expected_periods):
-    """Only overwrite summary counts after reading all configured sources."""
-    if not config.notion_summary_data_source_id and not expected_periods:
-        return
-    period_page_list = []
-    if config.notion_period_data_source_id:
-        period_page_list = query_all_notion_pages(config, config.notion_period_data_source_id)
+def summary_sources(config, expected):
     periods = {}
-    for row in period_page_list:
-        props = row["properties"]
-        key = get_notion_rich_text(props, "PeriodID")
-        period = parse_period_stat_page(row)
-        if (not key or key in periods or not period or not period.period_type or not period.period_text
-                or get_notion_number(props, "PlayTimeMinutes") is None
-                or not normalize_summary_key(period.period_type, period.period_text, period.page_id)):
-            raise ValueError("Invalid or duplicate period. Summary counts not changed.")
-        if key in expected_periods:
-            page_id, minutes, game_id, summary_id, payload = expected_periods[key]
-            if (period.page_id != page_id or period.playtime_minutes != minutes
-                    or period.period_text != payload.period_text or period.period_type != payload.period_type
-                    or get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME) != [game_id]
-                    or (summary_id and get_notion_relation_id_list(props, SUMMARY_RELATION_PROPERTY_NAME) != [summary_id])):
-                raise RuntimeError(f"Period or links not confirmed for {key}.")
-        periods[key] = period
-    if expected_periods.keys() - periods.keys():
-        raise RuntimeError("Missing period after write.")
+    blocked = set()
+    if config.notion_period_data_source_id:
+        for row in query_all_notion_pages(config, config.notion_period_data_source_id):
+            props = row["properties"]
+            key = get_notion_rich_text(props, "PeriodID")
+            period = parse_period_stat_page(row)
+            text = period.period_text if period else None
+            app = get_notion_number(props, "AppID")
+            minutes = get_notion_number(props, "PlayTimeMinutes")
+            if not text or not (is_valid_month_text(text) or is_valid_year_text(text)):
+                raise ValueError("Unidentifiable historical period.")
+            if (not period.period_type or not normalize_summary_key(period.period_type, text)
+                    or not app or not app.is_integer() or key != f"{text}_{int(app)}"
+                    or not minutes or minutes < 0 or not minutes.is_integer() or key in periods):
+                blocked.add(text)
+                original = (key or "").partition("_")[0]
+                if is_valid_year_text(original) or is_valid_month_text(original):
+                    blocked.add(original)
+                continue
+            if key in expected:
+                page_id, total, game_id, summary_id = expected[key]
+                if (row["id"] != page_id or minutes != total
+                        or get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME) != [game_id]
+                        or (summary_id and get_notion_relation_id_list(props, SUMMARY_RELATION_PROPERTY_NAME) != [summary_id])):
+                    return None
+            periods[key] = period
+    if expected.keys() - periods.keys():
+        return None
+    return list(periods.values()), blocked
+
+
+def summary_index(config):
+    rows = query_all_notion_pages(config, config.notion_summary_data_source_id)
+    blocked = set()
+    for row in rows:
+        if not parse_summary_page_key(row):
+            text = get_notion_title(row["properties"], "Period")
+            if not text or not (is_valid_month_text(text) or is_valid_year_text(text)):
+                raise ValueError("Unidentifiable summary period.")
+            blocked.add(text)
+    index, duplicates = build_summary_page_info_index(rows)
+    blocked.update(key[1] for key in duplicates)
+    return index, blocked
+
+
+def sync_summary_count_fields(config, games, periods, blocked, uncertain):
     if not config.notion_summary_data_source_id:
-        return
-    summary_page_list = query_all_notion_pages(config, config.notion_summary_data_source_id)
-    summary_page_info_index, duplicates = build_summary_page_info_index(summary_page_list)
-    if duplicates or len(summary_page_info_index) != len(summary_page_list):
-        raise ValueError("Invalid or duplicate summary page.")
-    counts = build_summary_count_map(list(games.values()), list(periods.values()))
-    changed = {}
-    for key in sorted(set(counts) | set(summary_page_info_index), key=sort_summary_key):
-        info = summary_page_info_index.get(key)
-        target = counts.get(key, SummaryCount())
-        if info and not config.notion_period_data_source_id:
-            target.played_game_count = info.summary_count.played_game_count
-            target.total_playtime_minutes = info.summary_count.total_playtime_minutes
-        if info and target == info.summary_count:
+        return len(blocked)
+    index, invalid = summary_index(config)
+    blocked.update(invalid)
+    for _, text in index:
+        uncertain.discard("summary:" + text)
+    counts = build_summary_count_map(list(games.values()), periods)
+    invalid_formulas = set().union(*(g.invalid_formulas for g in games.values()))
+    formula_fields = {NEW_GAME_NUM_PROPERTY_NAME: "Buy", COMPLETE_GAME_NUM_PROPERTY_NAME: "Complete",
+                      FULL_ACHIEVEMENT_GAME_NUM_PROPERTY_NAME: "FullAchievement"}
+    changes = {}
+    issues = set(blocked)
+    for key in sorted(counts.keys() | index.keys(), key=sort_summary_key):
+        kind, text = key
+        if text in blocked:
             continue
-        page_id = info.page_id if info else ensure_summary_page(config, build_summary_period_payload(*key))
-        if not page_id or not update_summary_count_page(config, page_id, key[1], key[0], target):
-            raise RuntimeError(f"Failed to update summary {key}.")
-        changed[key] = target
-    if changed:
-        rows = query_all_notion_pages(config, config.notion_summary_data_source_id)
-        actual, duplicates = build_summary_page_info_index(rows)
-        if duplicates or any(k not in actual or actual[k].summary_count != v for k, v in changed.items()):
-            raise RuntimeError("Summary write not confirmed.")
+        info = index.get(key)
+        target = counts.get(key, SummaryCount())
+        previous = info.summary_count if info else SummaryCount()
+        # An absent period, hidden formula or stale result must not zero a good count.
+        fields = build_summary_count_properties(target)
+        old = build_summary_count_properties(previous)
+        for name, prefix in formula_fields.items():
+            if prefix + kind in invalid_formulas:
+                fields.pop(name)
+                if old[name]["number"]:
+                    issues.add(text)
+        if (not config.notion_period_data_source_id or target.played_game_count < previous.played_game_count
+                or target.total_playtime_minutes < previous.total_playtime_minutes):
+            if config.notion_period_data_source_id:
+                issues.add(text)
+            fields.pop(PLAYED_GAME_NUM_PROPERTY_NAME)
+            fields.pop(TOTAL_PLAYTIME_MINUTES_PROPERTY_NAME)
+        if not any(value != old[name] for name, value in fields.items()):
+            continue
+        try:
+            page_id = info.page_id if info else ensure_summary_page(config, build_summary_period_payload(*key), uncertain)
+            if not update_notion_page(config, page_id, fields, "summary counts"):
+                raise Unconfirmed("Summary update failed.")
+            changes[key] = page_id, fields
+        except (ValueError, RuntimeError):
+            issues.add(text)
+    if changes:
+        def confirmed():
+            actual, invalid = summary_index(config)
+            for key, (page_id, fields) in changes.items():
+                if key not in actual or key[1] in invalid or actual[key].page_id != page_id:
+                    return None
+                values = build_summary_count_properties(actual[key].summary_count)
+                if any(values[name] != value for name, value in fields.items()):
+                    return None
+            return True
+        reread("SUMMARY_READBACK", confirmed)
+    if issues:
+        log_warning(f"SUMMARY_CHECK affected_periods={len(issues)} periods={','.join(sorted(issues)[:10])}")
+    return len(issues)
 
 
 def build_summary_page_info_index(
@@ -1840,19 +1884,18 @@ def parse_summary_count_from_page(page: dict[str, Any]) -> SummaryCount:
 def parse_summary_page_key(page: dict[str, Any]) -> Optional[tuple[str, str]]:
     """Parse one summary page key as a Period and Type pair."""
 
-    page_id = str(page.get("id", "unknown"))
     property_map = page.get("properties", {})
     if not isinstance(property_map, dict):
-        log_warning(f"Skipped summary page without valid properties. page_id={page_id}")
+        log_warning("Skipped summary page without valid properties.")
         return None
 
     period_text = get_notion_title(property_map, "Period")
     period_type = get_notion_select_name(property_map, "Type")
     if not period_text or not period_type:
-        log_warning(f"Skipped summary page without Period or Type. page_id={page_id}")
+        log_warning("Skipped summary page without Period or Type.")
         return None
 
-    return normalize_summary_key(period_type, period_text, f"summary_page_id={page_id}")
+    return normalize_summary_key(period_type, period_text)
 
 
 def build_summary_count_map(
@@ -1892,15 +1935,13 @@ def build_summary_count_map(
     for period_stat in period_stat_list:
         if not period_stat.period_text or not period_stat.period_type:
             log_warning(
-                "Skipped PlayedGameNum count for period statistic without Period or Type. "
-                f"page_id={period_stat.page_id}"
+                "Skipped PlayedGameNum count for period statistic without Period or Type."
             )
             continue
 
         summary_key = normalize_summary_key(
             period_stat.period_type,
             period_stat.period_text,
-            f"period_stat_page_id={period_stat.page_id}",
         )
         if summary_key is None:
             continue
@@ -1928,7 +1969,6 @@ def add_game_field_summary_count(
         summary_key = normalize_summary_key(
             PERIOD_TYPE_YEAR,
             year_text,
-            f"app_id={notion_game_page.app_id}, field={field_group_name}_year",
         )
         if summary_key is not None:
             increment_summary_count(summary_count_map, summary_key, count_property_name)
@@ -1937,7 +1977,6 @@ def add_game_field_summary_count(
         summary_key = normalize_summary_key(
             PERIOD_TYPE_MONTH,
             month_text,
-            f"app_id={notion_game_page.app_id}, field={field_group_name}_month",
         )
         if summary_key is not None:
             increment_summary_count(summary_count_map, summary_key, count_property_name)
@@ -1962,8 +2001,7 @@ def warn_if_year_month_mismatch(
     if month_text[:4] != year_text:
         log_warning(
             "Game year and month fields point to different years. "
-            f"app_id={notion_game_page.app_id}, name={notion_game_page.name}, "
-            f"field_group={field_group_name}, year={year_text}, month={month_text}. "
+            f"field_group={field_group_name}. "
             "The values are counted independently and are not corrected automatically."
         )
 
@@ -2000,7 +2038,7 @@ def get_or_create_summary_count(
     return summary_count
 
 
-def normalize_summary_key(period_type: str, period_text: str, context: str) -> Optional[tuple[str, str]]:
+def normalize_summary_key(period_type: str, period_text: str) -> Optional[tuple[str, str]]:
     """Validate and normalize a Period and Type pair."""
 
     period_type = period_type.strip()
@@ -2013,12 +2051,12 @@ def normalize_summary_key(period_type: str, period_text: str, context: str) -> O
         if is_valid_month_text(period_text):
             return period_type, period_text
     else:
-        log_warning(f"Skipped summary period with unsupported Type. context={context}, type={period_type}")
+        log_warning("Skipped summary period with unsupported Type.")
         return None
 
     log_warning(
         "Skipped summary period with invalid Period format. "
-        f"context={context}, period={period_text}, type={period_type}."
+        "Check Period and Type."
     )
     return None
 
@@ -2047,7 +2085,7 @@ def is_valid_month_text(text: str) -> bool:
 def build_summary_period_payload(period_type: str, period_text: str) -> Optional[PeriodPayload]:
     """Build a PeriodPayload used to create a missing summary row."""
 
-    summary_key = normalize_summary_key(period_type, period_text, "build_summary_period_payload")
+    summary_key = normalize_summary_key(period_type, period_text)
     if summary_key is None:
         return None
 
@@ -2065,23 +2103,6 @@ def build_summary_period_payload(period_type: str, period_text: str) -> Optional
         year=year,
         month=month,
         name=period_text,
-    )
-
-
-def update_summary_count_page(
-    config: Config,
-    page_id: str,
-    period_text: str,
-    period_type: str,
-    summary_count: SummaryCount,
-) -> bool:
-    """Overwrite the four numeric count fields on one summary page."""
-
-    return update_notion_page(
-        config,
-        page_id,
-        build_summary_count_properties(summary_count),
-        f"summary_count, period={period_text}, type={period_type}",
     )
 
 
@@ -2173,12 +2194,6 @@ def build_game_summary_properties(
     return property_map
 
 
-def build_game_context(steam_game: SteamGame) -> str:
-    """Build a stable short context string for logs."""
-
-    return f"app_id={steam_game.app_id}, name={steam_game.name}"
-
-
 def print_summary(stats: SyncStats) -> None:
     """Print sync summary counters."""
 
@@ -2210,20 +2225,33 @@ def plan_scope(config):
     return hashlib.sha256("|".join(s.replace("-", "") for s in sources).encode()).hexdigest()
 
 
+def verify_blank_baseline(config, old):
+    # Old SameDayRepeat could create a game page with both fields blank. Never
+    # replace a lost cumulative value with zero when there is accounting history.
+    if (old.unrecord_playtime_minutes is not None or
+            query_all_notion_pages(config, config.notion_playtime_data_source_id, by_app(old.app_id))):
+        raise Conflict("Missing cumulative baseline with existing history. Check the game table.")
+    log_info("Legacy game with no baseline or history. Applying first-discovery rule.")
+
+
 def make_plan(config, state, now, games, steam_games):
     initial = state.latest_index == 0
     repeat = state.last_update_datetime is not None and state.last_update_datetime.date() == now.date()
     mode = build_sync_mode(initial, repeat)
     changes = []
     stats = SyncStats()
+    needs_progress = mode == SYNC_MODE_DAILY
     for game in steam_games:
         old = games.get(game.app_id)
         before = old.total_playtime_minutes if old else 0
-        if not repeat and game.total_playtime_minutes < before:
-            raise ValueError(f"Steam total decreased for AppID {game.app_id}. Check before retrying.")
-        unrecord = game.total_playtime_minutes if initial else None
-        if not old:
-            unrecord = get_new_game_unrecord_playtime_minutes(game, not repeat, mode == SYNC_MODE_DAILY, initial)
+        if old and before is None:
+            verify_blank_baseline(config, old)
+        first_seen = not old or before is None
+        if first_seen and repeat:
+            needs_progress = True
+        if game.total_playtime_minutes < (before or 0):
+            raise Conflict("Steam total decreased. Check before retrying.")
+        unrecord = get_new_game_unrecord_playtime_minutes(game, initial) if first_seen else None
         ensure_header_image_url(game, old.header_image_url if old else None)
         if old and not game_page_needs_update(game, old, not repeat, unrecord):
             stats.unchanged_game_count += 1
@@ -2233,8 +2261,8 @@ def make_plan(config, state, now, games, steam_games):
         else:
             stats.created_game_count += 1
         delta = 0
-        if mode == SYNC_MODE_DAILY and (old is not None or unrecord == 0):
-            delta = game.total_playtime_minutes - before
+        if mode == SYNC_MODE_DAILY and (not first_seen or unrecord == 0):
+            delta = game.total_playtime_minutes - (before or 0)
         if delta:
             stats.created_playtime_record_count += 1
         changes.append({
@@ -2248,6 +2276,7 @@ def make_plan(config, state, now, games, steam_games):
     clear_recent = [app_id for app_id in extra
                     if games[app_id].recent_played or games[app_id].recent_played_time_minutes is not None]
     return {
+        **({"progress": 1} if needs_progress else {}),
         "version": sync_plan.VERSION, "scope": plan_scope(config),
         "index": state.latest_index + 1, "mode": mode, "created": format_beijing_datetime_for_notion(now),
         "sync_date": get_beijing_date_text(now), "record_date": get_beijing_record_date_text(now),
@@ -2256,22 +2285,66 @@ def make_plan(config, state, now, games, steam_games):
     }
 
 
-def log_properties(plan, status):
+def log_properties(plan, status, errors=0):
+    stats = SyncStats(**plan["stats"])
+    stats.error_count = errors
     return build_sync_log_properties(
         str(plan["index"]), datetime.fromisoformat(plan["created"]), plan["mode"], status,
-        SyncStats(**plan["stats"]), plan["steam_count"], plan["notion_count"],
+        stats, plan["steam_count"], plan["notion_count"],
     )
 
 
-def read_pending_plan(config, state):
-    url = f"https://api.notion.com/v1/blocks/{state.pending_page_id}/children"
-    plan = sync_plan.decode_plan(read_pages(config, url))
-    if (plan["scope"] != plan_scope(config) or plan["index"] != state.latest_index
-            or plan["mode"] != state.mode or plan["mode"] not in (SYNC_MODE_INITIAL, SYNC_MODE_DAILY)
+def read_record(config, page_id, *, verify_progress=False):
+    blocks = read_pages(config, f"https://api.notion.com/v1/blocks/{page_id}/children")
+    if not blocks:
+        return None
+    plan, progress = sync_plan.decode_record(blocks)
+    if progress:
+        block_id = progress["block_id"]
+        if not block_id:
+            raise Conflict("Missing progress block ID.")
+        if verify_progress:
+            # A stale listing could roll back a cursor or hide outstanding repairs.
+            result = notion_request(config, "GET", f"https://api.notion.com/v1/blocks/{block_id}")
+            if (not result.ok or result.data.get("id") != block_id
+                    or sync_plan.block_text(result.data) != sync_plan.block_text(blocks[-1])):
+                raise Unconfirmed("Progress listing disagrees with the saved block.")
+    return plan, progress
+
+
+def read_pending_plan(config, state, *, resuming=False):
+    record = reread("PLAN_READ", lambda: read_record(config, state.pending_page_id, verify_progress=resuming))
+    plan, progress = record
+    if plan["scope"] != plan_scope(config):
+        raise ScopeConflict("Account or data source mismatch.")
+    if (plan["index"] != state.latest_index
+            or plan["mode"] != state.mode or plan["mode"] not in ("Initial", "Daily", "SameDayRepeat")
+            or (plan["mode"] == "SameDayRepeat" and not progress)
             or plan["sync_date"] != get_beijing_date_text(state.last_update_datetime)
             or plan["record_date"] != get_beijing_record_date_text(state.last_update_datetime)):
-        raise ValueError("Pending plan does not match the account, data sources or sync log.")
-    return plan
+        raise Conflict("Pending plan does not match the account, data sources or sync log.")
+    return record
+
+
+def previous_repairs(config, state):
+    # Ignore old manual refreshes with no body. A successful log page is never edited.
+    for index, page_id, mode, errors, has_body in sorted(state.completed, reverse=True):
+        try:
+            if has_body or (errors and mode == SYNC_MODE_DAILY):
+                record = reread("PREVIOUS_PLAN", lambda: read_record(config, page_id, verify_progress=bool(errors)))
+            else:
+                record = read_record(config, page_id, verify_progress=bool(errors))
+        except ValueError:
+            log_error(f"PREVIOUS_PLAN plan={index} action=check_saved_body")
+            raise
+        if not record:
+            continue
+        plan, progress = record
+        if plan["index"] != index or plan["scope"] != plan_scope(config) or plan["mode"] != mode:
+            log_error("SCOPE_MISMATCH. Check Steam ID and data source IDs.")
+            raise ScopeConflict("Previous plan belongs to a different account or data source.")
+        return progress["repairs"] if progress else []
+    return []
 
 
 def save_plan(config, plan):
@@ -2280,13 +2353,94 @@ def save_plan(config, plan):
     )
     log_info(f"Sync plan {info}")
     result = notion_request(config, "POST", "https://api.notion.com/v1/pages", json_body=body)
-    if not result.ok:
-        raise RuntimeError(f"Plan creation not confirmed (HTTP {result.status_code}). Check log before retrying.")
-    saved = load_sync_log_state(config)
-    if (not saved.pending_page_id or saved.pending_page_id != result.data.get("id")
-            or read_pending_plan(config, saved) != plan):
-        raise RuntimeError("Plan read-back failed. No business data written.")
-    return saved.pending_page_id
+    page_id = result.data.get("id") if result.ok else None
+
+    def confirm():
+        saved = load_sync_log_state(config)
+        if not saved.pending_page_id:
+            return None
+        if page_id and saved.pending_page_id != page_id:
+            raise Conflict("Unexpected plan page.")
+        actual, progress = read_pending_plan(config, saved)
+        if actual != plan or (progress and (progress["started"] or progress["repairs"])):
+            raise Conflict("Plan read-back differs. No business data written.")
+        return saved.pending_page_id, progress
+
+    # A lost response can still have committed the plan. Only read after the first POST.
+    try:
+        return reread("PLAN_SAVE", confirm)
+    except ScopeConflict:
+        raise
+    except ValueError:
+        log_error(f"PLAN_VALIDATION plan={plan['index']} action=manual_check")
+        if page_id:
+            update_notion_page(config, page_id, {SYNC_LOG_ERROR_NUM_PROPERTY_NAME: {"number": 1}}, "plan validation")
+        raise
+
+
+def write_progress(config, progress, started, repairs):
+    if started < progress["started"]:
+        raise Conflict("Creation progress moved backwards.")
+    block = sync_plan.progress_block(progress["digest"], started, repairs)
+    block_id = progress["block_id"]
+    url = f"https://api.notion.com/v1/blocks/{block_id}"
+    result = notion_request(config, "PATCH", url, json_body={"code": {"rich_text": block["code"]["rich_text"]}})
+
+    def confirmed(response):
+        return (response.ok and response.data.get("id") == block_id
+                and sync_plan.block_text(response.data) == sync_plan.block_text(block))
+
+    if not confirmed(result):
+        reread("PROGRESS_WRITE", lambda: True if confirmed(notion_request(config, "GET", url)) else None)
+    progress.update(started=started, repairs=repairs)
+
+
+def query_one(config, source, filters):
+    rows = query_all_notion_pages(config, source, filters)
+    if len(rows) > 1:
+        raise Conflict("Duplicate records for one business key.")
+    return rows[0] if rows else None
+
+
+def by_app(app_id):
+    return {"property": "AppID", "number": {"equals": app_id}}
+
+
+def lookup_daily(config, day, app_id):
+    return query_one(config, config.notion_playtime_data_source_id, {"and": [
+        by_app(app_id), {"property": "Date", "date": {"equals": day}},
+    ]})
+
+
+def lookup_game(config, app_id):
+    row = query_one(config, config.notion_game_data_source_id, by_app(app_id))
+    if row is None:
+        return None
+    game = parse_game_rows(config, [row]).get(app_id)
+    if not game or game.app_id != app_id:
+        raise Conflict(f"GAME_IDENTITY page_end={row['id'][-8:]} Wrong game on targeted read.")
+    return game
+
+
+def lookup_started(label, lookup):
+    try:
+        return reread(label, lookup)
+    except Unconfirmed as error:
+        log_error(f"{label} CREATE_UNCONFIRMED matched=0 action=manual_check")
+        raise Conflict("A create may already have committed. Check the indicated operation.") from error
+
+
+def reconcile_create(config, progress, sequence, label, existing, lookup, uncertain=False):
+    # Count every potential create, including those reused on this replay.
+    log_info(f"stage={label} operation={sequence} matched={int(existing is not None)}")
+    if existing is not None:
+        return existing
+    if uncertain or (progress and sequence <= progress["started"]):
+        return lookup_started(label, lookup)
+    found = lookup()
+    if not found and progress:
+        write_progress(config, progress, sequence, progress["repairs"])
+    return found
 
 
 def day_records(config, record_date):
@@ -2294,46 +2448,28 @@ def day_records(config, record_date):
                                   {"property": "Date", "date": {"equals": record_date}})
     records = {}
     for row in rows:
-        app_id = int(row["properties"]["AppID"]["number"])
+        value = get_notion_number(row["properties"], "AppID")
+        if not value or value <= 0 or not value.is_integer():
+            raise Conflict("Invalid AppID on daily row.")
+        app_id = int(value)
         records.setdefault(app_id, []).append(row)
     return records
 
 
-def validate_daily(rows, change, record_date, game_id):
+def validate_daily(rows, change, record_date, game_id, *, allow_missing_link=False):
     if not rows:
         return
     props = rows[0]["properties"]
     game = change["game"]
-    if (len(rows) != 1 or not game_id
+    links = get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME)
+    if (len(rows) != 1 or not game_id or not rows[0].get("id")
             or props["Date"]["date"]["start"] != record_date
+            or get_notion_number(props, "AppID") != game["app_id"]
             or get_notion_number(props, "TotalPlaytimeMinutes") != game["total_playtime_minutes"]
             or get_notion_number(props, "DeltaMinutes") != change["delta"]
-            or get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME) != [game_id]):
-        raise ValueError(f"Conflicting or duplicate daily record for {record_date}, AppID={game['app_id']}.")
-
-
-def restore_game(config, game, old, change, repeat):
-    if change["id"] and (not old or old.page_id != change["id"]):
-        raise ValueError(f"Original game page missing or replaced for AppID={game.app_id}.")
-    if old and not repeat:
-        baseline = (change["before"], change["unrecord_before"])
-        target = (game.total_playtime_minutes, change["unrecord"] if change["unrecord"] is not None
-                  else change["unrecord_before"])
-        if (old.total_playtime_minutes, old.unrecord_playtime_minutes) not in (baseline, target):
-            raise ValueError(f"Playtime changed outside pending plan for AppID={game.app_id}.")
-    if old and not game_page_needs_update(game, old, not repeat, change["unrecord"]):
-        return old.page_id
-    props = build_game_properties(game, not repeat, change["unrecord"])
-    context = build_game_context(game)
-    if old:
-        if update_notion_page(config, old.page_id, props, context, game.header_image_url, game.icon_image_url):
-            return old.page_id
-    else:
-        page_id = create_notion_page(config, config.notion_game_data_source_id, props, context,
-                                     game.header_image_url, game.icon_image_url)
-        if page_id:
-            return page_id
-    raise RuntimeError(f"Failed to save game. {context}")
+            or (links != [game_id] and not (allow_missing_link and not links))):
+        log_error(f"DAILY_CONFLICT matched={len(rows)} action=manual_check")
+        raise Conflict("Conflicting or duplicate daily record.")
 
 
 def planned_game(change):
@@ -2343,170 +2479,502 @@ def planned_game(change):
     return SteamGame(**data)
 
 
-def rebuild_game_periods(config, game, game_id, old, day, daily_id, expected_periods):
-    """Recompute only this AppID's affected month and year, including manual history."""
-    if not config.notion_period_data_source_id:
-        return
-    rows = query_all_notion_pages(config, config.notion_playtime_data_source_id, {"and": [
-        {"property": "AppID", "number": {"equals": game.app_id}},
-        {"property": "Date", "date": {"on_or_after": f"{day.year}-01-01"}},
-        {"property": "Date", "date": {"before": f"{day.year + 1}-01-01"}},
-    ]})
-    if [row["id"] for row in rows if row["properties"]["Date"]["date"]["start"] == day.isoformat()] != [daily_id]:
-        raise RuntimeError("Today's daily record is not uniquely visible yet.")
-    game_page = notion_tools.RebuildGamePage(game_id, game.app_id, game.name, None, None, None, None, None, None)
-    game_index = notion_tools.RebuildGameIndex({game.app_id: game_page}, set())
-    parsed = notion_tools.parse_playtime_record_list(rows, game_index)
-    if len(parsed) != len(rows) or any(r.delta_minutes is None or not r.record_date for r in parsed):
-        raise ValueError(f"Invalid playtime history for AppID={game.app_id}.")
-    aggregates = notion_tools.build_period_aggregate_map(parsed)
-    payloads = build_period_payload_list(game, day)
-    period_ids = []
-    summary_ids = []
-    for payload in payloads:
-        key = payload.period_id
-        matches = query_all_notion_pages(config, config.notion_period_data_source_id,
-                                         {"property": "PeriodID", "rich_text": {"equals": key}})
-        if len(matches) > 1 or key not in aggregates:
-            raise ValueError(f"Duplicate period or missing daily records for {key}.")
-        summary_id = None
-        if config.notion_summary_data_source_id:
-            summary_id = ensure_summary_page(config, payload)
-            if not summary_id:
-                raise RuntimeError(f"Failed to ensure summary for {key}.")
-        summary_ids.append(summary_id)
-        minutes = aggregates[key].playtime_minutes
-        props = build_period_stat_properties(game, payload, game_id, summary_id, minutes)
-        if matches:
-            page_id = matches[0]["id"]
-            if get_notion_number(matches[0]["properties"], "AppID") != game.app_id:
-                raise ValueError(f"Period {key} has a conflicting AppID.")
-            if not update_notion_page(config, page_id, props, key):
-                raise RuntimeError(f"Failed to update period {key}.")
-        else:
-            page_id = create_notion_page(config, config.notion_period_data_source_id, props, key)
-            if not page_id:
-                raise RuntimeError(f"Failed to create period {key}.")
-        period_ids.append(page_id)
-        expected_periods[key] = (page_id, minutes, game_id, summary_id, payload)
-
-    relations = {PERIOD_RELATION_PROPERTY_NAME: build_relation_list_property(period_ids)}
-    if not update_notion_page(config, daily_id, relations, "daily period links"):
-        raise RuntimeError("Failed to link daily record to periods.")
-    result = PeriodSyncResult(period_ids, *summary_ids, payloads[0].period_text, payloads[1].period_text)
-    props = build_game_summary_properties(old, result)
-    if props and not update_notion_page(config, game_id, props, "game summary links"):
-        raise RuntimeError("Failed to update game summary links.")
-    return result
+def save_game(config, game, old, change, repeat):
+    if change["id"] and (not old or old.page_id != change["id"]):
+        raise Conflict("Original game page missing or replaced.")
+    first_seen = not change["id"] or change["before"] is None
+    if repeat and first_seen:
+        # Leave short first sessions for tomorrow. Freeze only a newly discovered long history.
+        game.total_playtime_minutes = change["unrecord"]
+        game.achievement_info = None
+    include_time = not repeat or first_seen
+    if old and include_time:
+        baseline = (change["before"], change["unrecord_before"])
+        target = (game.total_playtime_minutes, change["unrecord"] if change["unrecord"] is not None
+                  else change["unrecord_before"])
+        allowed = (baseline, target) if change["id"] else (target,)
+        if (old.total_playtime_minutes, old.unrecord_playtime_minutes) not in allowed:
+            raise Conflict("Playtime changed outside pending plan.")
+    if old and not game_page_needs_update(game, old, include_time, change["unrecord"]):
+        return old.page_id
+    props = build_game_properties(game, include_time, change["unrecord"])
+    if old:
+        if not update_notion_page(config, old.page_id, props, "game", game.header_image_url, game.icon_image_url):
+            raise Unconfirmed("Game update not confirmed.")
+        return old.page_id
+    page_id = create_notion_page(config, config.notion_game_data_source_id, props, "game",
+                                 game.header_image_url, game.icon_image_url)
+    if page_id:
+        return page_id
+    return lookup_started("GAME_CREATE", lambda: lookup_game(config, game.app_id)).page_id
 
 
-def apply_plan(config, plan, games):
+def ensure_daily(config, change, day, game_id, row):
+    game = planned_game(change)
+    if row:
+        validate_daily([row], change, day, game_id, allow_missing_link=True)
+        if not get_notion_relation_id_list(row["properties"], GAME_LOG_RELATION_PROPERTY_NAME):
+            links = {GAME_LOG_RELATION_PROPERTY_NAME: build_relation_property(game_id)}
+            if not update_notion_page(config, row["id"], links, "daily game link"):
+                raise Unconfirmed("Daily relation not confirmed.")
+        return row["id"]
+    props = build_playtime_properties(game, change["delta"], day, game_id)
+    page_id = create_notion_page(config, config.notion_playtime_data_source_id, props, "daily")
+    if page_id:
+        return page_id
+    row = lookup_started("DAILY_CREATE", lambda: lookup_daily(config, day, game.app_id))
+    validate_daily([row], change, day, game_id)
+    return row["id"]
+
+
+def apply_core(config, plan, games, progress, resuming):
     repeat = plan["mode"] == SYNC_MODE_SAME_DAY_REPEAT
+    initial = plan["mode"] == SYNC_MODE_INITIAL
     day = plan["record_date"]
-    has_records = any(c["delta"] for c in plan["changes"])
-    records = day_records(config, day) if has_records else {}
-    expected_periods = {}
-    expected_links = {}
-    for change in plan["changes"]:
+    records = day_records(config, day) if any(c["delta"] for c in plan["changes"]) else {}
+    sequence = 0
+    legacy_ambiguous = resuming and not progress and not initial
+    expected = {}
+    daily = {}
+    for item, change in enumerate(plan["changes"], 1):
         game = planned_game(change)
-        old = games.get(game.app_id)
-        rows = records.get(game.app_id, [])
+        app_id = game.app_id
+        old = games.get(app_id)
+        rows = records.get(app_id, [])
+        if not initial:
+            log_info(f"plan={plan['index']} item={item}/{len(plan['changes'])} stage=core")
+        # Old V2 processed rows serially. A verified unchanged baseline shows that
+        # subsequent rows were not reached, even when the old plan has no cursor.
+        if (legacy_ambiguous and change["id"] and change["delta"] and not rows
+                and (old.total_playtime_minutes or 0) == change["before"]):
+            verified = reread("LEGACY_BASELINE", lambda: lookup_game(config, app_id))
+            if verified.page_id != old.page_id or verified.total_playtime_minutes != old.total_playtime_minutes:
+                raise Unconfirmed("Legacy baseline changed. Check the pending plan.")
+            legacy_ambiguous = False
+        if old and old.total_playtime_minutes is None and resuming:
+            verify_blank_baseline(config, old)
+            # Pre-progress V2 used 0 in the frozen plan for a blank baseline.
+            if not progress and change["before"] == 0:
+                old.total_playtime_minutes = 0
+        if not change["id"] and not initial:
+            sequence += 1
+            old = reconcile_create(config, progress, sequence, "GAME_LOOKUP", old,
+                                   lambda: lookup_game(config, app_id), legacy_ambiguous)
         if change["delta"]:
-            validate_daily(rows, change, day, old.page_id if old else None)
-        game_id = restore_game(config, game, old, change, repeat)
-        if not change["delta"]:
-            continue
-        if rows:
-            daily_id = rows[0]["id"]
-        else:
-            props = build_playtime_properties(game, change["delta"], day, game_id)
-            daily_id = create_notion_page(config, config.notion_playtime_data_source_id, props, build_game_context(game))
-            if not daily_id:
-                raise RuntimeError(f"Failed to create playtime record for AppID={game.app_id}.")
-        expected_links[game.app_id] = rebuild_game_periods(
-            config, game, game_id, old, date.fromisoformat(day), daily_id, expected_periods
-        )
+            validate_daily(rows, change, day, old.page_id if old else None, allow_missing_link=True)
+        # An existing cumulative value equal to the target is ambiguous for a pre-cursor plan.
+        legacy_uncertain = legacy_ambiguous and old and old.total_playtime_minutes == game.total_playtime_minutes
+        game_id = save_game(config, game, old, change, repeat)
+        expected[app_id] = (game_id, game, change)
+        if change["delta"]:
+            sequence += 1
+            row = reconcile_create(config, progress, sequence, "DAILY_LOOKUP", rows[0] if rows else None,
+                                   lambda: lookup_daily(config, day, app_id), legacy_uncertain)
+            daily[app_id] = ensure_daily(config, change, day, game_id, row)
 
     for app_id in plan["clear_recent"]:
-        old = games[app_id]
+        old = games.get(app_id) or reread("RECENT_LOOKUP", lambda: lookup_game(config, app_id))
         props = {RECENT_PLAYED_PROPERTY_NAME: {"number": 0}, RECENT_PLAYED_TIME_MINUTES_PROPERTY_NAME: {"number": None}}
-        if not update_notion_page(config, old.page_id, props, f"clear recent AppID={app_id}"):
-            raise RuntimeError("Failed to clear recent game fields.")
+        if not update_notion_page(config, old.page_id, props, "clear recent"):
+            raise Unconfirmed("Failed to clear recent game fields.")
 
-    saved_games = load_games(config)
-    if not repeat:
-        saved_records = day_records(config, day) if has_records else {}
-        for change in plan["changes"]:
-            game = planned_game(change)
-            saved = saved_games[game.app_id]
-            if (saved.total_playtime_minutes != game.total_playtime_minutes
-                    or (change["unrecord"] is not None and saved.unrecord_playtime_minutes != change["unrecord"])):
-                raise RuntimeError(f"Game totals not confirmed for AppID={game.app_id}.")
-            if change["delta"]:
-                rows = saved_records.get(game.app_id)
-                if not rows:
-                    raise RuntimeError(f"Missing daily record for AppID={game.app_id}.")
-                validate_daily(rows, change, day, saved.page_id)
-                links = expected_links[game.app_id]
-                if links:
-                    ids = get_notion_relation_id_list(rows[0]["properties"], PERIOD_RELATION_PROPERTY_NAME)
-                    if set(ids) != set(links.period_page_id_list):
-                        raise RuntimeError(f"Daily period links not confirmed for AppID={game.app_id}.")
-                    if links.year_summary_page_id and (
-                        links.year_summary_page_id not in saved.year_summary_page_id_list
-                        or links.month_summary_page_id not in saved.month_summary_page_id_list
-                        or links.year_text not in saved.played_year_name_list
-                        or links.month_text not in saved.played_month_name_list
-                    ):
-                        raise RuntimeError(f"Summary links not confirmed for AppID={game.app_id}.")
-    sync_summary_count_fields(config, saved_games, expected_periods)
+    identities = {game.page_id: app_id for app_id, game in games.items()}
+    identities.update({page_id: app_id for app_id, (page_id, _, _) in expected.items()})
+    saved = reread("GAME_READBACK", lambda: load_games(config, identities))
+
+    def verified_game(app_id, current):
+        if not current:
+            return None
+        if app_id in expected:
+            page_id, game, change = expected[app_id]
+            if current.page_id != page_id:
+                raise Conflict("Game page ID changed.")
+            if not repeat or not change["id"] or change["before"] is None:
+                unrecord = change["unrecord"] if change["unrecord"] is not None else change["unrecord_before"]
+                if (current.total_playtime_minutes != game.total_playtime_minutes
+                        or current.unrecord_playtime_minutes != unrecord):
+                    return None
+            elif (current.total_playtime_minutes != change["before"]
+                  or current.unrecord_playtime_minutes != change["unrecord_before"]):
+                raise Conflict("Baseline changed during same-day refresh.")
+        elif current.page_id != games[app_id].page_id:
+            raise Conflict("Unexpected game identity.")
+        return current
+
+    for app_id in games.keys() | expected.keys():
+        if not verified_game(app_id, saved.get(app_id)):
+            # Reconcile only the missing row. Do not repeatedly scan a large library.
+            saved[app_id] = reread("GAME_READBACK", lambda: verified_game(app_id, lookup_game(config, app_id)))
+
+    if daily:
+        stored = day_records(config, day)
+        for app_id, page_id in daily.items():
+            game_id, game, change = expected[app_id]
+            rows = stored.get(app_id)
+            if not rows:
+                rows = [reread("DAILY_READBACK", lambda: lookup_daily(config, day, app_id))]
+            validate_daily(rows, change, day, game_id, allow_missing_link=True)
+            if rows[0]["id"] != page_id:
+                raise Conflict("Daily page ID changed.")
+            if not get_notion_relation_id_list(rows[0]["properties"], GAME_LOG_RELATION_PROPERTY_NAME):
+                def check_link():
+                    row = lookup_daily(config, day, app_id)
+                    if not row or not get_notion_relation_id_list(row["properties"], GAME_LOG_RELATION_PROPERTY_NAME):
+                        return None
+                    validate_daily([row], change, day, game_id)
+                    return row if row["id"] == page_id else None
+                reread("DAILY_GAME_LINK", check_link)
+    return saved, [[day, app_id, page_id, expected[app_id][2]["delta"], expected[app_id][1].total_playtime_minutes]
+                   for app_id, page_id in daily.items()]
 
 
-def finish_plan(config, plan, page_id, games):
-    apply_plan(config, plan, games)
-    props = log_properties(plan, SYNC_STATUS_SUCCESS)
+def period_lookup(config, payload, game):
+    row = query_one(config, config.notion_period_data_source_id,
+                    {"property": "PeriodID", "rich_text": {"equals": payload.period_id}})
+    if row is None:
+        row = query_one(config, config.notion_period_data_source_id, {"and": [
+            by_app(game.app_id), {"property": "Period", "select": {"equals": payload.period_text}},
+        ]})
+    if row:
+        props = row["properties"]
+        links = get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME)
+        if (get_notion_rich_text(props, "PeriodID") != payload.period_id
+                or get_notion_number(props, "AppID") != game.app_id
+                or get_notion_select_name(props, "Period") != payload.period_text
+                or get_notion_select_name(props, "Type") != payload.period_type
+                or links not in ([], [game.page_id])):
+            raise ValueError("Period identity conflict.")
+    return row
+
+
+def daily_values(row):
+    props = row["properties"]
+    return (props["Date"]["date"]["start"], get_notion_number(props, "DeltaMinutes"),
+            get_notion_number(props, "TotalPlaytimeMinutes"))
+
+
+def history_totals(config, game, task, payloads, existing, already_applied, current_task):
+    day, app_id, daily_id, delta, total = task
+    year = int(day[:4])
+    rows = query_all_notion_pages(config, config.notion_playtime_data_source_id, {"and": [
+        by_app(app_id),
+        {"property": "Date", "date": {"on_or_after": f"{year}-01-01"}},
+        {"property": "Date", "date": {"before": f"{year + 1}-01-01"}},
+    ]})
+    totals = {payload.period_text: 0 for payload in payloads}
+    current = None
+    seen = {}
+    for row in rows:
+        props = row["properties"]
+        fingerprint = daily_values(row)
+        stamp, minutes, cumulative = fingerprint
+        links = get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME)
+        if current_task and (stamp == day or row["id"] == daily_id):
+            if (current or stamp != day or row["id"] != daily_id or minutes != delta or cumulative != total
+                    or get_notion_number(props, "AppID") != app_id
+                    or links != [game.page_id]):
+                raise DailyConflict("Verified daily row changed or duplicated.")
+        if (get_notion_number(props, "AppID") != app_id or date.fromisoformat(stamp).year != year
+                or minutes is None or not minutes.is_integer() or minutes < 0 or fingerprint in seen
+                or links not in ([], [game.page_id])):
+            raise ValueError("Ambiguous history. Check manual entries.")
+        seen[fingerprint] = row["id"]
+        if stamp == day:
+            if (current or row["id"] != daily_id or minutes != delta or cumulative != total
+                    or links != [game.page_id]):
+                raise ValueError("Daily history differs from the verified row.")
+            current = props
+        for text in totals:
+            if stamp.startswith(text):
+                totals[text] += int(minutes)
+    if current is None:
+        return None
+    verify_history = False
+    for payload, row in zip(payloads, existing):
+        if not row:
+            continue
+        old = get_notion_number(row["properties"], "PlayTimeMinutes")
+        value = totals[payload.period_text]
+        if old is None or value < old:
+            return None
+        if value < old + delta:
+            if payload.period_id not in already_applied:
+                return None
+            verify_history = True
+    if verify_history:
+        # A replay may already be counted. Equal totals can also hide a missing
+        # day of the same length. Cross-check by AppID without the date filter.
+        history = query_all_notion_pages(config, config.notion_playtime_data_source_id, by_app(app_id))
+        same_year = [r for r in history if r["properties"]["Date"]["date"]["start"].startswith(f"{year}-")]
+        if len(same_year) != len(seen) or {daily_values(r): r["id"] for r in same_year} != seen:
+            return None
+    return totals, current
+
+
+def rebuild_game_periods(config, game, task, expected, uncertain, current_task, resuming):
+    day, app_id, daily_id, delta, total = task
+    payloads = build_period_payload_list(game, date.fromisoformat(day))
+    existing = [period_lookup(config, p, game) for p in payloads]
+    # A recovery or an earlier repair can already include today's delta.
+    already_applied = {p.period_id for p in payloads} if resuming or not current_task else expected.keys()
+    totals, daily_props = reread("PERIOD_HISTORY", lambda: history_totals(
+        config, game, task, payloads, existing, already_applied, current_task))
+    period_ids, summary_ids = [], []
+    old_links = get_notion_relation_id_list(daily_props, PERIOD_RELATION_PROPERTY_NAME)
+    if set(old_links) - {row["id"] for row in existing if row}:
+        raise ValueError("Check existing daily links before creating periods.")
+    for payload, row in zip(payloads, existing):
+        key = payload.period_id
+        summary_id = None
+        if config.notion_summary_data_source_id:
+            linked = get_notion_relation_id_list(row["properties"], SUMMARY_RELATION_PROPERTY_NAME) if row else []
+            summary_id = ensure_summary_page(config, payload, uncertain, linked)
+            if linked and linked != [summary_id]:
+                raise ValueError("Period points to a different summary.")
+        summary_ids.append(summary_id)
+        minutes = totals[payload.period_text]
+        props = build_period_stat_properties(game, payload, game.page_id, summary_id, minutes)
+        if row:
+            page_id = row["id"]
+            uncertain.discard(key)
+            if not update_notion_page(config, page_id, props, "period"):
+                raise Unconfirmed("Period update failed.")
+        else:
+            if key in uncertain:
+                raise Unconfirmed("Period create still unconfirmed.")
+            uncertain.add(key)
+            page_id = create_notion_page(config, config.notion_period_data_source_id, props, "period")
+            if not page_id:
+                page_id = reread("PERIOD_CREATE", lambda: period_lookup(config, payload, game))["id"]
+        period_ids.append(page_id)
+        expected[key] = (page_id, minutes, game.page_id, summary_id)
+
+    if set(old_links) != set(period_ids):
+        relations = {PERIOD_RELATION_PROPERTY_NAME: build_relation_list_property(period_ids)}
+        if not update_notion_page(config, daily_id, relations, "daily period links"):
+            raise Unconfirmed("Daily link update failed.")
+    result = PeriodSyncResult(period_ids, *summary_ids, payloads[0].period_text, payloads[1].period_text)
+    if summary_ids[0]:
+        complete_game_links(config, game)
+    props = build_game_summary_properties(game, result)
+    if props:
+        if not update_notion_page(config, game.page_id, props, "game summary links"):
+            raise Unconfirmed("Game link update failed.")
+        # A second repair for this game must merge with links written in this run.
+        for prop, attr in ((MONTH_SUMMARY_RELATION_PROPERTY_NAME, game.month_summary_page_id_list),
+                           (YEAR_SUMMARY_RELATION_PROPERTY_NAME, game.year_summary_page_id_list)):
+            attr[:] = get_notion_relation_id_list(props, prop)
+        game.played_month_name_list = get_notion_multi_select_name_list(props, PLAYED_MONTH_PROPERTY_NAME)
+        game.played_year_name_list = get_notion_multi_select_name_list(props, PLAYED_YEAR_PROPERTY_NAME)
+
+    def confirmed():
+        # A changed core row is more serious than delayed visibility of its statistics.
+        try:
+            row = lookup_daily(config, day, app_id)
+            if not row:
+                return None
+            props = row["properties"]
+            if (row["id"] != daily_id or daily_values(row) != (day, delta, total)
+                    or get_notion_number(props, "AppID") != app_id
+                    or get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME) != [game.page_id]):
+                raise Conflict("Daily values or game identity changed.")
+            saved = lookup_game(config, app_id) if summary_ids[0] else None
+            if saved and saved.page_id != game.page_id:
+                raise Conflict("Game page replaced.")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            if current_task:
+                raise DailyConflict("Core row changed during the final link check.") from error
+            raise
+        if set(get_notion_relation_id_list(props, PERIOD_RELATION_PROPERTY_NAME)) != set(period_ids):
+            return None
+        if summary_ids[0]:
+            if saved:
+                complete_game_links(config, saved)
+            if (not saved
+                    or summary_ids[0] not in saved.year_summary_page_id_list
+                    or summary_ids[1] not in saved.month_summary_page_id_list
+                    or day[:4] not in saved.played_year_name_list or day[:7] not in saved.played_month_name_list):
+                return None
+        return True
+    reread("STAT_LINKS", confirmed)
+
+
+def sync_derived(config, games, tasks, previous, resuming):
+    # Only failed per-game work and unconfirmed creates need persistence.
+    # Summaries are scanned on every run, including days with no new minutes.
+    uncertain = {item for item in previous if isinstance(item, str)}
+    work = {tuple(item) for item in previous if isinstance(item, list)}
+    current = set(map(tuple, tasks)) if config.notion_period_data_source_id else set()
+    work.update(current)
+    expected, blocked, failed = {}, set(), []
+    for number, task in enumerate(sorted(work), 1):
+        day, app_id, *_ = task
+        try:
+            if app_id not in games:
+                raise ValueError("Game for repair missing.")
+            rebuild_game_periods(config, games[app_id], task, expected, uncertain, task in current, resuming)
+        except DailyConflict:
+            raise
+        except (ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+            log_warning(f"PERIOD_CHECK item={number} error={type(error).__name__}")
+            failed.append(list(task))
+            blocked.update((day[:4], day[:7]))
+    periods = []
+    if expected or config.notion_summary_data_source_id:
+        try:
+            periods, invalid = reread("PERIOD_READBACK", lambda: summary_sources(config, expected))
+            blocked.update(invalid)
+            uncertain.difference_update(expected)
+        except (ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+            log_warning(f"PERIOD_READBACK error={type(error).__name__}")
+            return max(1, len(work)), [list(t) for t in sorted(work)] + sorted(uncertain)
+    try:
+        issues = sync_summary_count_fields(config, games, periods, blocked, uncertain)
+    except (ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+        # The full summary calculation is repeated on every run, even with no changes.
+        log_warning(f"SUMMARY_CHECK error={type(error).__name__}")
+        issues = 1
+    return max(issues, len(failed), len(uncertain)), failed + sorted(uncertain)
+
+
+def finish_plan(config, plan, page_id, progress, games, previous, *, resuming=False):
+    try:
+        if resuming:
+            # Check every frozen identity before replaying even the first change.
+            originals = {c["id"]: c["game"]["app_id"] for c in plan["changes"] if c["id"]}
+            games = load_games(config, originals)
+            for original_id, app_id in originals.items():
+                if app_id not in games:
+                    games[app_id] = reread("GAME_LOOKUP", lambda: lookup_game(config, app_id))
+                if games[app_id].page_id != original_id:
+                    raise Conflict(f"GAME_IDENTITY page_end={original_id[-8:]} Original game page replaced.")
+            new_apps = {c["game"]["app_id"] for c in plan["changes"] if not c["id"]}
+            if len(games.keys() - new_apps) < plan["notion_count"]:
+                raise Unconfirmed("Pending plan's original library is incomplete.")
+        saved_games, tasks = apply_core(config, plan, games, progress, resuming)
+        pending = previous + (progress["repairs"] if progress else [])
+        errors, repairs = sync_derived(config, saved_games, tasks, pending, resuming)
+        if plan.get("recent_unavailable"):
+            errors += 1
+        if repairs and not progress:
+            # Legacy plans cannot safely carry new recovery metadata.
+            raise Unconfirmed("Cannot defer incomplete statistics without a progress block.")
+        if progress and progress["repairs"] != repairs:
+            write_progress(config, progress, progress["started"], repairs)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        if page_id:
+            update_notion_page(config, page_id, {SYNC_LOG_ERROR_NUM_PROPERTY_NAME: {"number": 1}}, "manual check")
+        log_error(f"MANUAL_CHECK plan={plan['index']} error={type(error).__name__}")
+        raise
+    props = log_properties(plan, SYNC_STATUS_SUCCESS, errors)
     if page_id:
-        if not update_notion_page(config, page_id, props, "complete sync plan"):
-            raise RuntimeError("Could not confirm completion of the sync plan.")
-    elif not create_notion_page(config, config.notion_sync_log_data_source_id, props, "same day repeat"):
-        raise RuntimeError("Could not create same-day sync log.")
-    print_summary(SyncStats(**plan["stats"]))
+        # Timeout after commit is possible. Decide from the log, never by replaying a POST.
+        update_notion_page(config, page_id, props, "complete sync plan")
+    else:
+        page_id = create_notion_page(config, config.notion_sync_log_data_source_id, props, "same day repeat")
+
+    def completed():
+        state = load_sync_log_state(config)
+        if (state.pending_page_id or state.latest_index != plan["index"] or state.mode != plan["mode"]
+                or (page_id and state.latest_page_id != page_id)
+                or get_beijing_date_text(state.last_update_datetime) != plan["sync_date"]
+                or state.status != SYNC_STATUS_SUCCESS or state.error_count != errors):
+            return None
+        return state
+    state = reread("LOG_COMPLETION", completed)
+    stats = SyncStats(**plan["stats"])
+    stats.error_count = errors
+    print_summary(stats)
+    return state
+
+
+def preflight(config, state):
+    games = load_games(config)
+    if state.latest_index:
+        if not games:
+            raise Conflict("Update log exists but no Steam game pages were found. Check the data sources.")
+        if len(games) < state.game_count:
+            def confirm_library():
+                saved = load_games(config)
+                return saved if len(saved) >= state.game_count else None
+            games = reread("GAME_COUNT", confirm_library)
+        return games
+    # Explicitly check other tables only on a possible first installation.
+    if games:
+        raise Conflict("Steam games exist with an empty update log. Initialization refused.")
+    for source in (config.notion_playtime_data_source_id, config.notion_period_data_source_id,
+                   config.notion_summary_data_source_id):
+        if source and query_all_notion_pages(config, source):
+            raise Conflict("History exists without an update log. Initialization refused.")
+    return games
 
 
 def run_sync():
+    global retry_budget
+    retry_budget = RetryBudget()
     config = load_config()
     if not config:
         raise RuntimeError("Missing synchronization configuration.")
+    sources = [config.notion_game_data_source_id, config.notion_playtime_data_source_id,
+               config.notion_period_data_source_id, config.notion_summary_data_source_id,
+               config.notion_sync_log_data_source_id]
+    ids = [source.replace("-", "").lower() for source in sources if source]
+    if len(set(ids)) != len(ids):
+        raise Conflict("Each Notion table must use a distinct data source ID.")
     state = load_sync_log_state(config)
+    previous = previous_repairs(config, state)
     if state.pending_page_id:
-        plan = read_pending_plan(config, state)
-        log_info(f"Resuming {plan['mode']} plan {plan['index']} for {plan['sync_date']}.")
-        finish_plan(config, plan, state.pending_page_id, load_games(config))
-        state = load_sync_log_state(config)
-        if state.pending_page_id or state.latest_index != plan["index"]:
-            raise RuntimeError("Recovered log not yet confirmed. Stopping before the next snapshot.")
+        try:
+            plan, progress = read_pending_plan(config, state, resuming=True)
+        except ScopeConflict:
+            log_error("SCOPE_MISMATCH. Check Steam ID and data source IDs.")
+            raise
+        except ValueError:
+            log_error(f"PLAN_VALIDATION plan={state.latest_index} action=manual_check")
+            update_notion_page(config, state.pending_page_id, {SYNC_LOG_ERROR_NUM_PROPERTY_NAME: {"number": 1}},
+                               "plan validation")
+            raise
+        log_info(f"Resuming {plan['mode']} plan {plan['index']}.")
+        state = finish_plan(config, plan, state.pending_page_id, progress, None, previous, resuming=True)
+        previous = previous_repairs(config, state)
 
     now = get_beijing_now()
     expected_date = os.environ.get("SYNC_EXPECTED_DATE", "")
     if expected_date and expected_date != get_beijing_date_text(now):
-        raise RuntimeError("Dispatch date differs from Beijing today. Skipping the new snapshot.")
+        raise Unconfirmed("Dispatch date differs from Beijing today. Skipping the new snapshot.")
     if state.last_update_datetime and state.last_update_datetime.date() > now.date():
-        raise ValueError("The sync log contains a future date.")
-    games = load_games(config)
-    steam_games = fetch_steam_game_list(config)
-    if steam_games is None:
-        raise RuntimeError("Steam game list unavailable.")
+        raise Conflict("The sync log contains a future date.")
+    games = preflight(config, state)
+    snapshot = fetch_steam_game_list(config, initial=not state.latest_index, games=games, previous_count=state.steam_count)
+    if snapshot is None:
+        raise Unconfirmed("Steam game list unavailable.")
+    steam_games, recent_ok = snapshot
+    if not steam_games:
+        raise Unconfirmed("Empty Steam library.")
     if get_beijing_now().date() != now.date():
-        raise RuntimeError("Steam snapshot crossed midnight. Retry for the current day.")
+        raise Unconfirmed("Steam snapshot crossed midnight. Retry for the current day.")
     if not state.last_update_datetime or state.last_update_datetime.date() != now.date():
         update_game_achievement_info_list(config, steam_games)
     plan = make_plan(config, state, now, games, steam_games)
-    log_info(f"Mode={plan['mode']}, sync_date={plan['sync_date']}, record_date={plan['record_date']}")
-    page_id = None
-    if plan["mode"] != SYNC_MODE_SAME_DAY_REPEAT:
-        page_id = save_plan(config, plan)
-    finish_plan(config, plan, page_id, games)
+    if not recent_ok:
+        plan["clear_recent"] = []
+        plan["recent_unavailable"] = True
+    if previous:
+        plan["progress"] = 1
+    log_info(f"Mode={plan['mode']} plan={plan['index']}")
+    page_id, progress = None, None
+    if plan["mode"] != SYNC_MODE_SAME_DAY_REPEAT or "progress" in plan:
+        page_id, progress = save_plan(config, plan)
+    finish_plan(config, plan, page_id, progress, games, previous)
 
 
 if __name__ == "__main__":
-    run_sync()
+    try:
+        run_sync()
+    except (Conflict, Unconfirmed, RateLimited, sync_plan.PlanCapacityError) as error:
+        log_error(f"{type(error).__name__}: {error}")
+        raise SystemExit(1) from None
+    except Exception as error:
+        # API bodies, URLs, and Python tracebacks may include private content.
+        log_error(f"Sync stopped ({type(error).__name__}). Check the last stage and private Notion log.")
+        raise SystemExit(1) from None

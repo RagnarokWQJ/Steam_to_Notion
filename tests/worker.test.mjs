@@ -12,11 +12,11 @@ const env = { ...github, NOTION_MONITOR_TOKEN: "fakeNotion", NOTION_SYNC_LOG_DAT
 const RealDate = Date;
 const realFetch = globalThis.fetch;
 
-function row(status = "Success", mode = "Daily") {
+function row(status = "Success", mode = "Daily", errors = 0, date = "2027-01-01") {
     return { properties: {
         Mode: { select: { name: mode } }, Status: { select: { name: status } },
-        DateTime: { date: { start: "2027-01-01T05:20:01+08:00" } },
-        ErrorNum: { number: 0 }, CreatedPlaytimeRecordNum: { number: 2 }
+        DateTime: { date: { start: date + "T05:20:01+08:00" } },
+        ErrorNum: { number: errors }, CreatedPlaytimeRecordNum: { number: 2 }
     } };
 }
 
@@ -43,11 +43,13 @@ function fixture(t, opts = {}) {
             return Response.json({ workflow_runs: opts.recent ?? [run] });
         }
         if (url.includes("api.notion.com")) {
-            const filter = JSON.parse(init.body).filter.and;
+            const [date, pending] = JSON.parse(init.body).filter.or;
+            const filter = date.and;
+            if (pending.property !== "Status" || pending.select.equals !== "Running") errors.push("pending");
             if (filter[0].date.on_or_after !== "2027-01-01T00:00:00+08:00" ||
                 filter[1].date.before !== "2027-01-02T00:00:00+08:00") errors.push("date");
             if (opts.notAvailable) return Response.json({}, { status: 401 });
-            return Response.json({ results: opts.rows ?? [row()], has_more: opts.more || false });
+            return Response.json({ results: opts.rows ?? [row()], has_more: opts.more || false, ...opts.page });
         }
         if (url.endsWith("SCTfake.send")) {
             messages.push(init.body.get("title"));
@@ -78,6 +80,13 @@ const active = { ...failure, id: 41, status: "in_progress", conclusion: null };
 const cases = [
     ["daily", {}, 1, /同步成功/],
     ["daily and later repeat", { rows: [row("Success", "SameDayRepeat"), row()] }, 1, /同步成功/],
+    ["prior pending", { rows: [row("Running", "Daily", 0, "2026-12-31")], run: failure }, 1, /往日/],
+    ["manual review", { rows: [row("Running", "Daily", 1)], run: failure }, 1, /人工/],
+    ["statistics deferred", { rows: [row("Success", "Daily", 1)] }, 1, /已记账.*统计/],
+    ["repeat blocked", { rows: [row(), row("Running", "SameDayRepeat")], run: failure }, 1, /刷新未完成/],
+    ["repeat warning", { rows: [row(), row("Success", "SameDayRepeat", 1)] }, 1, /刷新有异常/],
+    ["two unfinished plans", { rows: [row("Running"), row("Running", "SameDayRepeat")], run: failure }, 1, /无法核实/],
+    ["rerun of first job", { rows: [], run: { ...failure, run_attempt: 2 } }, 1, /未补跑/],
     ["failed before plan", { rows: [], run: failure }, 2, /受理补跑/],
     ["interrupted", { rows: [row("Running")], run: failure }, 2, /受理补跑/],
     ["newer dispatch", { rows: [row("Running")], run: failure, recent: [{ ...failure, id: 43 }, failure] }, 1, /其他运行/],
@@ -105,6 +114,10 @@ const cases = [
     ["only repeat", { rows: [row("Success", "SameDayRepeat")], run: failure }, 1, /无法核实/],
     ["ambiguous daily", { rows: [row(), row()], run: failure }, 1, /无法核实/],
     ["Notion failure", { notAvailable: true, run: failure }, 1, /无法核实/],
+    ["incomplete result", { rows: [], page: { request_status: { type: "incomplete" } }, run: failure }, 1, /无法核实/],
+    ["dangling cursor", { rows: [], page: { next_cursor: "lost" }, run: failure }, 1, /无法核实/],
+    ["invalid query status", { rows: [], page: { request_status: null }, run: failure }, 1, /无法核实/],
+    ["prior repeat", { rows: [row(), row("Success", "SameDayRepeat", 0, "2026-12-31")] }, 1, /无法核实/],
     ["partial query", { more: true, run: failure }, 1, /无法核实/],
     ["day changed", { rows: [], crossDay: true, run: failure }, 1, /跨日/],
     ["initialization", { rows: [row("Running", "Initial")], run: failure }, 1, /初始化未完成/],

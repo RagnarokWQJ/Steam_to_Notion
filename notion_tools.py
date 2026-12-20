@@ -78,7 +78,6 @@ class NotionConfig:
     template_id: Optional[str] = None
     erase_content: bool = False
     dry_run: bool = False
-    keep_extra_period_stats: bool = False
     csv_file_path: Optional[str] = None
     game_name_column: str = DEFAULT_GAME_NAME_COLUMN
     entry_date_column: str = DEFAULT_ENTRY_DATE_COLUMN
@@ -200,7 +199,6 @@ class RebuildStats:
 
     created_period_count: int = 0
     updated_period_count: int = 0
-    archived_period_count: int = 0
     updated_playtime_count: int = 0
     updated_game_count: int = 0
     created_summary_count: int = 0
@@ -251,6 +249,7 @@ def send_http_request(
 ) -> RequestResult:
     """Send an HTTP request with small retry handling and no uncaught exception."""
 
+    read_only = method == "GET" or url.endswith("/query")
     for attempt_index in range(1, MAX_RETRY_COUNT + 1):
         try:
             response = requests.request(
@@ -258,22 +257,32 @@ def send_http_request(
                 url=url,
                 headers=headers,
                 json=json_body,
-                timeout=REQUEST_TIMEOUT_SECONDS,
+                timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=False,
             )
         except requests.RequestException as error:
-            if attempt_index < MAX_RETRY_COUNT:
+            if read_only and attempt_index < MAX_RETRY_COUNT:
                 time.sleep(attempt_index)
                 continue
-            return RequestResult(False, {}, None, str(error))
+            return RequestResult(False, {}, None, type(error).__name__)
 
-        if response.status_code in RETRY_STATUS_CODE_SET and attempt_index < MAX_RETRY_COUNT:
+        if response.status_code == 503 and method == "POST" and url.endswith("/pages"):
+            try:
+                saved_id = response.json().get("additional_data", {}).get("committed_resource_id")
+            except (ValueError, AttributeError):
+                saved_id = None
+            if isinstance(saved_id, str) and saved_id:
+                saved = send_http_request("GET", f"{url}/{saved_id}", headers=headers)
+                if saved.ok and saved.data.get("id") == saved_id:
+                    return saved
+                raise RuntimeError("Page commit unconfirmed. Check the existing page before retrying.")
+        if (read_only and response.status_code in RETRY_STATUS_CODE_SET and attempt_index < MAX_RETRY_COUNT):
             retry_after_text = response.headers.get("Retry-After")
             retry_after_seconds = parse_retry_after(retry_after_text, attempt_index)
             time.sleep(retry_after_seconds)
             continue
 
         if response.status_code < 200 or response.status_code >= 300:
-            return RequestResult(False, {}, response.status_code, response.text)
+            return RequestResult(False, {}, response.status_code, response.text if response.status_code == 400 else "HTTP error")
 
         try:
             return RequestResult(True, response.json(), response.status_code, "")
@@ -326,6 +335,7 @@ def query_all_notion_pages_from_url(config: NotionConfig, url: str) -> Optional[
     """Query all pages from a Notion query endpoint URL."""
 
     page_list: list[dict[str, Any]] = []
+    seen = set()
     start_cursor: Optional[str] = None
 
     while True:
@@ -335,30 +345,40 @@ def query_all_notion_pages_from_url(config: NotionConfig, url: str) -> Optional[
 
         result = notion_request(config, "POST", url, json_body=body)
         if not result.ok:
-            log_error(
-                "Failed to query Notion pages. "
-                f"url={url}, status={result.status_code}, reason={result.error_message}"
-            )
-            return None
-
-        result_list = result.data.get("results", [])
-        if isinstance(result_list, list):
-            page_list.extend(result_list)
-
-        if not result.data.get("has_more"):
+            if not start_cursor and result.status_code == 404 and "/data_sources/" in url:
+                return None
+            raise RuntimeError(f"Notion query failed (HTTP {result.status_code}).")
+        rows, start_cursor = validate_query_page(result.data, seen)
+        page_list.extend(rows)
+        if start_cursor is None:
             return page_list
 
-        start_cursor = result.data.get("next_cursor")
-        if not start_cursor:
-            log_error("Notion query reported has_more=true but did not return next_cursor.")
-            return None
+
+def validate_query_page(data, seen):
+    """Reject incomplete Notion pages before using an empty or partial result."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Notion response.")
+    rows = data.get("results")
+    status = data.get("request_status", {"type": "complete"})
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+            or not isinstance(data.get("has_more"), bool)
+            or not isinstance(status, dict) or status.get("type") != "complete"):
+        raise ValueError("Incomplete Notion query.")
+    cursor = data.get("next_cursor")
+    if data["has_more"]:
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Invalid Notion pagination cursor.")
+        seen.add(cursor)
+    elif cursor is not None:
+        raise ValueError("Unexpected cursor on final Notion page.")
+    return rows, cursor
 
 
 def get_notion_number(property_map: dict[str, Any], property_name: str) -> Optional[float]:
     """Read a Notion number property."""
 
     number_value = property_map.get(property_name, {}).get("number")
-    if isinstance(number_value, (int, float)):
+    if type(number_value) in (int, float):
         return float(number_value)
     return None
 
@@ -422,21 +442,16 @@ def get_notion_select_name(property_map: dict[str, Any], property_name: str) -> 
 
 
 def get_notion_relation_id_list(property_map: dict[str, Any], property_name: str) -> list[str]:
-    """Read a Notion relation property as page ids."""
-
-    relation_item_list = property_map.get(property_name, {}).get("relation", [])
-    if not isinstance(relation_item_list, list):
-        return []
-
-    page_id_list: list[str] = []
-    for relation_item in relation_item_list:
-        if not isinstance(relation_item, dict):
-            continue
-        page_id = relation_item.get("id")
-        if isinstance(page_id, str) and page_id:
-            page_id_list.append(page_id)
-
-    return page_id_list
+    """Never interpret truncated or malformed links as an empty relation."""
+    prop = property_map.get(property_name, {})
+    if not isinstance(prop, dict) or prop.get("has_more") or not isinstance(prop.get("relation", []), list):
+        raise ValueError("Incomplete relation.")
+    ids = []
+    for item in prop.get("relation", []):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+            raise ValueError("Malformed relation.")
+        ids.append(item["id"])
+    return ids
 
 
 def get_notion_date(property_map: dict[str, Any], property_name: str) -> Optional[date]:
@@ -538,7 +553,7 @@ def get_page_app_id(page: dict[str, Any]) -> Optional[int]:
         return None
 
     app_id_number = get_notion_number(property_map, "AppID")
-    if app_id_number is None:
+    if app_id_number is None or app_id_number <= 0 or not app_id_number.is_integer():
         return None
 
     return int(app_id_number)
@@ -551,6 +566,50 @@ def get_page_id(page: dict[str, Any]) -> Optional[str]:
     if isinstance(page_id, str) and page_id:
         return page_id
     return None
+
+
+def steam_game_rows(rows, expected_by_page=None):
+    """Validate table A before indexing it. Only an explicit empty number can be a draft."""
+    expected_by_page = expected_by_page or {}
+    steam_rows = []
+    seen_pages = set()
+    seen_apps = set()
+    for row in rows:
+        page_id = get_page_id(row)
+        props = row.get("properties")
+        if (not page_id or not page_id.strip() or page_id in seen_pages
+                or row.get("object", "page") != "page" or not isinstance(props, dict)):
+            raise ValueError("Invalid or duplicate game page. Check the game table query.")
+        seen_pages.add(page_id)
+        # Show enough to find the page in Notion without publishing its full ID or title.
+        hint = f"GAME_IDENTITY page_end={page_id[-8:]}"
+        prop = props.get("AppID")
+        if not isinstance(prop, dict) or prop.get("type", "number") != "number" or "number" not in prop:
+            raise ValueError(f"{hint} Missing or invalid AppID number property.")
+        app_id = prop["number"]
+        if page_id in expected_by_page and app_id != expected_by_page[page_id]:
+            raise ValueError(f"{hint} AppID differs from the original game page. Check the pending plan.")
+        if app_id is None:
+            for key in ("TotalPlaytimeMinutes", "UnrecordPlaytimeMinutes"):
+                if key in props:
+                    value = props[key]
+                    if (not isinstance(value, dict) or value.get("type", "number") != "number"
+                            or "number" not in value or value["number"] is not None):
+                        raise ValueError(f"{hint} Empty AppID. Check {key} on the original page.")
+            for key in (MONTH_SUMMARY_RELATION_PROPERTY_NAME, YEAR_SUMMARY_RELATION_PROPERTY_NAME):
+                if key in props:
+                    value = props[key]
+                    if (not isinstance(value, dict) or value.get("type", "relation") != "relation"
+                            or value.get("relation") != [] or value.get("has_more", False) is not False):
+                        raise ValueError(f"{hint} Empty AppID. Check {key} on the original page.")
+            continue
+        if get_page_app_id(row) != app_id:
+            raise ValueError(f"{hint} AppID must be a positive integer.")
+        if app_id in seen_apps:
+            raise ValueError(f"{hint} Duplicate game AppID. Check the game table.")
+        seen_apps.add(app_id)
+        steam_rows.append(row)
+    return steam_rows
 
 
 def get_page_name(page: dict[str, Any]) -> Optional[str]:
@@ -682,27 +741,12 @@ def update_notion_page(
 
     url = f"https://api.notion.com/v1/pages/{page_id}"
     result = notion_request(config, "PATCH", url, json_body={"properties": property_map})
-    if result.ok:
+    if result.ok and result.data.get("id") == page_id:
         return True
 
     log_error(
         "Failed to update Notion page. "
-        f"context={context}, page_id={page_id}, status={result.status_code}, reason={result.error_message}"
-    )
-    return False
-
-
-def archive_notion_page(config: NotionConfig, page_id: str, context: str) -> bool:
-    """Archive one Notion page."""
-
-    url = f"https://api.notion.com/v1/pages/{page_id}"
-    result = notion_request(config, "PATCH", url, json_body={"archived": True})
-    if result.ok:
-        return True
-
-    log_error(
-        "Failed to archive Notion page. "
-        f"context={context}, page_id={page_id}, status={result.status_code}, reason={result.error_message}"
+        f"context={context}, page_id={page_id}, status={result.status_code}"
     )
     return False
 
@@ -734,7 +778,7 @@ def create_notion_page(
             log_warning(
                 "Failed to create Notion page with default template. "
                 f"Retrying without template. context={context}, "
-                f"status={last_result.status_code}, reason={last_result.error_message}"
+                f"status={last_result.status_code}"
             )
             fallback_body = {
                 "parent": parent,
@@ -760,7 +804,7 @@ def create_notion_page(
 
     log_error(
         "Failed to create Notion page. "
-        f"context={context}, status={last_result.status_code}, reason={last_result.error_message}"
+        f"context={context}, status={last_result.status_code}"
     )
     return None
 
@@ -782,13 +826,13 @@ def update_page_relation(config: NotionConfig, playtime_page_id: str, game_page_
     }
     result = notion_request(config, "PATCH", url, json_body=body)
 
-    if result.ok:
+    if result.ok and result.data.get("id") == playtime_page_id:
         return True
 
     log_error(
         "Failed to update playtime GameLogRelation. "
         f"playtime_page_id={playtime_page_id}, game_page_id={game_page_id}, "
-        f"status={result.status_code}, reason={result.error_message}"
+        f"status={result.status_code}"
     )
     return False
 
@@ -800,11 +844,8 @@ def run_repair_relations(config: NotionConfig) -> None:
         log_error("Missing --game-data-source-id or --playtime-data-source-id.")
         return
 
-    log_info(
-        "Starting repair-relations. "
-        f"game_data_source_id={config.game_data_source_id}, "
-        f"playtime_data_source_id={config.playtime_data_source_id}"
-    )
+    require_completed_sync(config)
+    log_info("Starting repair-relations.")
     game_page_list = query_all_notion_pages(config, config.game_data_source_id)
     if game_page_list is None:
         log_error(
@@ -813,6 +854,7 @@ def run_repair_relations(config: NotionConfig) -> None:
         )
         return
 
+    game_page_list = steam_game_rows(game_page_list)
     playtime_page_list = query_all_notion_pages(config, config.playtime_data_source_id)
     if playtime_page_list is None:
         log_error(
@@ -861,6 +903,12 @@ def run_repair_relations(config: NotionConfig) -> None:
             )
             continue
 
+        linked = get_notion_relation_id_list(playtime_page["properties"], GAME_LOG_RELATION_PROPERTY_NAME)
+        if linked:
+            if linked != [game_page_id]:
+                raise ValueError("Existing game link conflicts with AppID. Review it before repairing.")
+            skipped_count += 1
+            continue
         if update_page_relation(config, playtime_page_id, game_page_id):
             updated_count += 1
             log_info(
@@ -910,7 +958,7 @@ def apply_template_to_page(
     log_error(
         "Failed to apply template to page. "
         f"page_id={page_id}, template_id={template_id}, erase_content={erase_content}, "
-        f"status={result.status_code}, reason={result.error_message}"
+        f"status={result.status_code}"
     )
     return False
 
@@ -1192,7 +1240,7 @@ def update_entry_date(config: NotionConfig, page_id: str, game_name: str, entry_
     log_error(
         "Failed to update game entry date. "
         f"page_id={page_id}, game_name={game_name}, entry_date={entry_date}, "
-        f"status={result.status_code}, reason={result.error_message}"
+        f"status={result.status_code}"
     )
     return False
 
@@ -1221,6 +1269,7 @@ def run_sync_entry_dates(config: NotionConfig) -> None:
         )
         return
 
+    page_list = steam_game_rows(page_list)
     log_info(
         "Loaded Notion game pages for entry date sync. "
         f"notion_page_count={len(page_list)}, csv_game_count={len(row_by_game_name)}"
@@ -1370,7 +1419,9 @@ def parse_playtime_record(
         return None
 
     delta_number = get_notion_number(property_map, "DeltaMinutes")
-    delta_minutes = int(delta_number) if delta_number is not None else None
+    if delta_number is None or not delta_number.is_integer() or delta_number < 0:
+        return None
+    delta_minutes = int(delta_number)
 
     return PlaytimeRecord(
         page_id=page_id,
@@ -1661,8 +1712,7 @@ def ensure_summary_page(
 
     page_id = create_notion_page(config, config.summary_data_source_id, property_map, context)
     if page_id is None:
-        stats.error_count += 1
-        return None
+        raise RuntimeError("Summary creation not confirmed. Check the table before retrying.")
 
     stats.created_summary_count += 1
     summary_page_info_index[summary_key] = SummaryPageInfo(page_id=page_id, summary_count=SummaryCount())
@@ -1727,6 +1777,8 @@ def upsert_period_stat_pages(
             summary_key,
             stats,
         )
+        if not summary_page_id:
+            raise RuntimeError("Cannot rebuild without a confirmed summary.")
         period_aggregate.summary_page_id = summary_page_id
         property_map = build_period_stat_properties(period_aggregate, summary_page_id)
         existing_period_page = period_id_to_page.get(period_id)
@@ -1748,8 +1800,7 @@ def upsert_period_stat_pages(
                 f"period_id={period_id}",
             )
             if page_id is None:
-                stats.error_count += 1
-                continue
+                raise RuntimeError("Period creation not confirmed. Check the table before retrying.")
 
             period_aggregate.period_page_id = page_id
             period_id_to_page[period_id] = PeriodStatPage(
@@ -1780,41 +1831,6 @@ def upsert_period_stat_pages(
                 f"period_id={period_id}, page_id={existing_period_page.page_id}, "
                 f"playtime_minutes={period_aggregate.playtime_minutes}"
             )
-        else:
-            stats.error_count += 1
-
-
-def archive_extra_period_stat_pages(
-    config: NotionConfig,
-    period_id_to_aggregate: dict[str, PeriodAggregate],
-    period_id_to_page: dict[str, PeriodStatPage],
-    stats: RebuildStats,
-) -> None:
-    """Archive period statistic pages that are no longer derived from playtime records."""
-
-    for period_id in sorted(period_id_to_page):
-        if period_id in period_id_to_aggregate:
-            continue
-
-        period_page = period_id_to_page[period_id]
-        if config.keep_extra_period_stats:
-            log_warning(
-                "Extra period stat page was kept because --keep-extra-period-stats is enabled. "
-                f"period_id={period_id}, page_id={period_page.page_id}"
-            )
-            continue
-
-        if config.dry_run:
-            stats.archived_period_count += 1
-            log_info(
-                "[DRY-RUN] Would archive extra period stat page. "
-                f"period_id={period_id}, page_id={period_page.page_id}"
-            )
-            continue
-
-        if archive_notion_page(config, period_page.page_id, f"extra_period_id={period_id}"):
-            stats.archived_period_count += 1
-            log_info(f"Archived extra period stat page. period_id={period_id}, page_id={period_page.page_id}")
         else:
             stats.error_count += 1
 
@@ -2056,26 +2072,15 @@ def build_summary_count_properties(summary_count: SummaryCount) -> dict[str, Any
     }
 
 
-def summary_count_equals(left: SummaryCount, right: SummaryCount) -> bool:
-    """Return true when two SummaryCount values are equal."""
-
-    return (
-        left.new_game_count == right.new_game_count
-        and left.complete_game_count == right.complete_game_count
-        and left.full_achievement_game_count == right.full_achievement_game_count
-        and left.played_game_count == right.played_game_count
-        and left.total_playtime_minutes == right.total_playtime_minutes
-    )
-
-
 def update_summary_count_pages(
     config: NotionConfig,
     summary_count_map: dict[tuple[str, str], SummaryCount],
     summary_page_info_index: dict[tuple[str, str], SummaryPageInfo],
     duplicate_summary_key_set: set[tuple[str, str]],
     stats: RebuildStats,
+    skipped_fields: set[str],
 ) -> None:
-    """Ensure summary pages exist and update numeric summary counts."""
+    """Ensure summary pages exist and update only verified numeric fields."""
 
     target_key_set = set(summary_count_map) | set(summary_page_info_index)
     for summary_key in sorted(target_key_set, key=sort_summary_key):
@@ -2088,18 +2093,11 @@ def update_summary_count_pages(
             continue
 
         summary_count = summary_count_map.get(summary_key, SummaryCount())
-        summary_page_id = ensure_summary_page(
-            config,
-            summary_page_info_index,
-            duplicate_summary_key_set,
-            summary_key,
-            stats,
-        )
-        if summary_page_id is None:
-            continue
-
-        current_summary_count = summary_page_info_index[summary_key].summary_count
-        if summary_count_equals(current_summary_count, summary_count):
+        current = summary_page_info_index.get(summary_key)
+        old = build_summary_count_properties(current.summary_count if current else SummaryCount())
+        property_map = {name: value for name, value in build_summary_count_properties(summary_count).items()
+                        if name not in skipped_fields and value != old[name]}
+        if not property_map:
             stats.unchanged_summary_count += 1
             log_info(
                 "Summary count unchanged. "
@@ -2107,7 +2105,11 @@ def update_summary_count_pages(
             )
             continue
 
-        property_map = build_summary_count_properties(summary_count)
+        summary_page_id = ensure_summary_page(
+            config, summary_page_info_index, duplicate_summary_key_set, summary_key, stats,
+        )
+        if not summary_page_id:
+            raise RuntimeError("Cannot confirm the target summary.")
         context = f"summary_period={summary_key[1]}, type={summary_key[0]}"
         if config.dry_run:
             stats.updated_summary_count += 1
@@ -2131,6 +2133,91 @@ def sort_summary_key(summary_key: tuple[str, str]) -> tuple[str, int]:
     return period_text, type_order
 
 
+def require_completed_sync(config):
+    source = os.environ.get("NOTION_SYNC_LOG_DATA_SOURCE_ID")
+    if not source:
+        if config.dry_run:
+            log_warning("No update log supplied. Preview only.")
+            return
+        raise ValueError("Set NOTION_SYNC_LOG_DATA_SOURCE_ID to check for pending plans.")
+    sources = [source, config.game_data_source_id, config.playtime_data_source_id,
+               config.period_data_source_id, config.summary_data_source_id]
+    sources = [s for s in sources if s]
+    if len({s.replace("-", "").lower() for s in sources}) != len(sources):
+        raise ValueError("Each table requires a distinct data source.")
+    logs = query_all_notion_pages(config, source)
+    if not logs or any(get_notion_select_name(p["properties"], "Status") not in
+                       ("Success", "CompletedWithErrors") for p in logs):
+        raise ValueError("Missing or unfinished update log. Complete synchronization before rebuilding.")
+    indexes = [get_notion_title(p["properties"], "Index") or "" for p in logs]
+    if (any(not v.isdecimal() or int(v) <= 0 for v in indexes)
+            or len(set(map(int, indexes))) != len(indexes)):
+        raise ValueError("Invalid or duplicate update log index.")
+
+
+def check_rebuild_sources(config, game_rows, daily_rows, period_rows, summary_rows,
+                          games, records, periods, summaries, aggregates):
+    if (not game_rows or not daily_rows or len(games.app_id_to_game_page) != len(game_rows)
+            or len(records) != len(daily_rows) or len(periods) != len(period_rows)
+            or len(summaries) != len(summary_rows)):
+        raise ValueError("Missing, invalid or duplicate rebuild data. No changes made.")
+    seen = set()
+    for row, record in zip(daily_rows, records):
+        props = row["properties"]
+        key = (record.app_id, record.record_date, record.delta_minutes, get_notion_number(props, "TotalPlaytimeMinutes"))
+        if (not record.record_date or key in seen or get_notion_relation_id_list(
+                props, GAME_LOG_RELATION_PROPERTY_NAME) not in ([], [record.game_page.page_id])):
+            raise ValueError("Ambiguous daily history. Verify dates, duplicate rows and game links.")
+        seen.add(key)
+    for row in period_rows:
+        props = row["properties"]
+        key = get_notion_rich_text(props, "PeriodID")
+        period = periods[key]
+        app_id = get_page_app_id(row)
+        game = games.app_id_to_game_page.get(app_id)
+        summary = summaries.get((period.period_type, period.period_text))
+        links = get_notion_relation_id_list(props, SUMMARY_RELATION_PROPERTY_NAME)
+        if (not game or key != f"{period.period_text}_{app_id}"
+                or not period.period_type or not period.period_text
+                or not normalize_summary_key(period.period_type, period.period_text, "rebuild")
+                or get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME) not in ([], [game.page_id])
+                or (links and (not summary or links != [summary.page_id]))):
+            raise ValueError("Period identity or links cannot be verified.")
+    if periods.keys() - aggregates.keys():
+        raise ValueError("Periods without source records. Check the history before rebuilding. No pages archived.")
+    skipped_fields = set()
+    for row in game_rows:
+        props = row["properties"]
+        for group, field in (("Buy", NEW_GAME_NUM_PROPERTY_NAME), ("Complete", COMPLETE_GAME_NUM_PROPERTY_NAME),
+                             ("FullAchievement", FULL_ACHIEVEMENT_GAME_NUM_PROPERTY_NAME)):
+            for suffix, parse in (("Year", get_notion_formula_year_text), ("Month", get_notion_formula_month_text)):
+                key = group + suffix
+                formula = props.get(key, {}).get("formula") or {}
+                kind = formula.get("type") if isinstance(formula, dict) else None
+                if kind not in ("number", "string") or (formula.get(kind) not in (None, "") and not parse(props, key)):
+                    skipped_fields.add(field)
+    if skipped_fields:
+        log_warning(f"Optional formulas unavailable. Preserving {sorted(skipped_fields)}.")
+    # A deliberate manual edit may lower totals. Confirm the same complete inputs twice before applying it.
+    counts = build_summary_count_map(games, aggregates)
+    decreasing = any(period.playtime_minutes > aggregates[key].playtime_minutes for key, period in periods.items())
+    for key, info in summaries.items():
+        old, new = info.summary_count, counts.get(key, SummaryCount())
+        target = build_summary_count_properties(new)
+        decreasing |= any(value["number"] > target[name]["number"] for name, value in
+                          build_summary_count_properties(old).items() if name not in skipped_fields)
+    if decreasing and not config.dry_run:
+        for source, rows in ((config.game_data_source_id, game_rows), (config.playtime_data_source_id, daily_rows),
+                             (config.period_data_source_id, period_rows), (config.summary_data_source_id, summary_rows)):
+            check = query_all_notion_pages(config, source)
+            if source == config.game_data_source_id and check is not None:
+                check = steam_game_rows(check)
+            if check is None or len(check) != len(rows) or (
+                    {r["id"]: r["properties"] for r in check} != {r["id"]: r["properties"] for r in rows}):
+                raise ValueError("Source changed while confirming a decrease. Run a new preview.")
+    return skipped_fields
+
+
 def run_rebuild_derived_stats(config: NotionConfig) -> None:
     """Rebuild derived period statistics, relations, and summary counts."""
 
@@ -2149,9 +2236,10 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
 
     log_info(
         "Starting rebuild-derived-stats. "
-        f"dry_run={config.dry_run}, keep_extra_period_stats={config.keep_extra_period_stats}"
+        f"dry_run={config.dry_run}"
     )
 
+    require_completed_sync(config)
     game_page_list = query_all_notion_pages(config, config.game_data_source_id)
     playtime_page_list = query_all_notion_pages(config, config.playtime_data_source_id)
     period_page_list = query_all_notion_pages(config, config.period_data_source_id)
@@ -2165,6 +2253,7 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
         log_error("Failed to load all required Notion data sources. Rebuild was not run.")
         return
 
+    game_page_list = steam_game_rows(game_page_list)
     stats = RebuildStats()
     game_index = build_rebuild_game_index(game_page_list)
     playtime_record_list = parse_playtime_record_list(playtime_page_list, game_index)
@@ -2182,6 +2271,12 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
         f"period_aggregate_count={len(period_id_to_aggregate)}"
     )
 
+    skipped_fields = check_rebuild_sources(
+        config, game_page_list, playtime_page_list, period_page_list, summary_page_list,
+        game_index, playtime_record_list, period_id_to_page, summary_page_info_index, period_id_to_aggregate,
+    )
+    if not config.dry_run:
+        require_completed_sync(config)
     upsert_period_stat_pages(
         config,
         period_id_to_aggregate,
@@ -2191,9 +2286,14 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
         duplicate_summary_key_set,
         stats,
     )
-    archive_extra_period_stat_pages(config, period_id_to_aggregate, period_id_to_page, stats)
+    if stats.error_count:
+        raise RuntimeError("Period rebuild failed. Relations and summaries left untouched.")
     update_playtime_record_relations(config, playtime_record_list, period_id_to_aggregate, stats)
+    if stats.error_count:
+        raise RuntimeError("Daily links not confirmed. Game links and summaries left untouched.")
     update_game_derived_fields(config, game_index, period_id_to_aggregate, stats)
+    if stats.error_count:
+        raise RuntimeError("Game links not confirmed. Summaries left untouched.")
     summary_count_map = build_summary_count_map(game_index, period_id_to_aggregate)
     update_summary_count_pages(
         config,
@@ -2201,13 +2301,15 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
         summary_page_info_index,
         duplicate_summary_key_set,
         stats,
+        skipped_fields,
     )
 
+    if stats.error_count:
+        raise RuntimeError("Rebuild did not complete. Check the affected summaries.")
     log_info(
         "Rebuild derived stats summary: "
         f"created_period_count={stats.created_period_count}, "
         f"updated_period_count={stats.updated_period_count}, "
-        f"archived_period_count={stats.archived_period_count}, "
         f"updated_playtime_count={stats.updated_playtime_count}, "
         f"updated_game_count={stats.updated_game_count}, "
         f"created_summary_count={stats.created_summary_count}, "
@@ -2246,7 +2348,6 @@ def load_notion_config(argument: argparse.Namespace) -> Optional[NotionConfig]:
         template_id=getattr(argument, "template_id", None),
         erase_content=bool(getattr(argument, "erase_content", False)),
         dry_run=bool(getattr(argument, "dry_run", False)),
-        keep_extra_period_stats=bool(getattr(argument, "keep_extra_period_stats", False)),
         csv_file_path=getattr(argument, "csv_file_path", None),
         game_name_column=getattr(argument, "game_name_column", DEFAULT_GAME_NAME_COLUMN),
         entry_date_column=getattr(argument, "entry_date_column", DEFAULT_ENTRY_DATE_COLUMN),
@@ -2315,7 +2416,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     rebuild_parser.add_argument(
         "--keep-extra-period-stats",
         action="store_true",
-        help="Report extra period stat pages instead of archiving them.",
+        help="Accepted for older commands. Unmatched periods always stop the rebuild without archiving.",
     )
 
     return parser
@@ -2360,7 +2461,8 @@ def main(argument_list: Optional[Sequence[str]] = None) -> None:
     try:
         run_command(argument, parser)
     except Exception as error:
-        log_error(f"Unexpected top-level error was caught: {error}")
+        log_error(f"Maintenance stopped ({type(error).__name__}): {error}")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

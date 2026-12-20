@@ -66,6 +66,8 @@ class Database:
         self.tables = {k: {} for k in ("games", "daily", "period", "summary", "log")}
         self.blocks = {}
         self.writes = []
+        self.reads = []
+        self.output = io.StringIO()
         self.stop = None
         self.fail_query = None
         if initialized:
@@ -80,14 +82,27 @@ class Database:
 
     def request(self, method, url, *, json_body=None, **kwargs):
         path = url.split("/v1/")[1].split("/")
+        if path[0] == "blocks" and path[-1] != "children":
+            block = next(b for blocks in self.blocks.values() for b in blocks if b.get("id") == path[1])
+            if method == "PATCH":
+                self.writes.append((method, "progress"))
+                if self.stop == ("before", len(self.writes)):
+                    raise PowerLoss
+                block["code"].update(deepcopy(json_body["code"]))
+                if self.stop == ("after", len(self.writes)):
+                    raise PowerLoss
+                if self.stop == ("timeout", len(self.writes)):
+                    return m.RequestResult(False, {}, None, "timeout")
+            return m.RequestResult(True, deepcopy(block), 200, "")
         if path[-1] in ("query", "children"):
+            self.reads.append(path[1])
             if path[-1] == "query":
                 if path[1] == self.fail_query:
                     return m.RequestResult(False, {}, 401, "unauthorized")
                 results = [{"id": k, "properties": p} for k, p in self.tables[path[1]].items()
                            if matches(p, json_body.get("filter"))]
             else:
-                results = self.blocks[path[1]]
+                results = self.blocks.get(path[1], [])
             return m.RequestResult(True, {"results": deepcopy(results), "has_more": False, "next_cursor": None}, 200, "")
         assert path[0] == "pages"
         props = json_body["properties"]
@@ -98,6 +113,8 @@ class Database:
         if method == "POST":
             key = self.add(table, props)
             self.blocks[key] = deepcopy(json_body.get("children", []))
+            for i, block in enumerate(self.blocks[key]):
+                block["id"] = f"{key}-block-{i}"
         else:
             key = path[1]
             self.tables[table][key].update(normalize(props))
@@ -107,15 +124,40 @@ class Database:
             return m.RequestResult(False, {}, None, "timeout after commit")
         return m.RequestResult(True, {"id": key}, 200, "")
 
-    def sync(self, when="2027-01-01T05:20", totals=(160, 30, 620), steam=None):
+    def sync(self, when="2027-01-01T05:20", totals=(160, 30, 620), steam=None, recent_ok=True):
         if steam is None and totals is not None:
             steam = [game(i + 1, t) for i, t in enumerate(totals)]
-        with redirect_stdout(io.StringIO()), patch.object(m.requests.sessions.Session, "request",
+        with redirect_stdout(self.output), patch.object(m.time, "sleep"), patch.object(m.requests.sessions.Session, "request",
                 side_effect=AssertionError("Network not allowed")), patch.multiple(
                 m, load_config=lambda: self.cfg, get_beijing_now=lambda: stamp(when),
-                send_http_request=self.request, fetch_steam_game_list=lambda _: steam,
+                send_http_request=self.request, fetch_steam_game_list=lambda _, **kw: (steam, recent_ok) if steam is not None else None,
                 ensure_header_image_url=lambda *args: None, update_game_achievement_info_list=lambda *args: None):
             m.run_sync()
+
+    def resolve_interrupted_create(self):
+        """Simulate operator verification in the marker-before-POST power-loss window only."""
+        if self.writes[-1] not in (("PATCH", "progress"), ("POST", "daily"), ("POST", "games")):
+            return
+        log_id = next(reversed(self.tables["log"]))
+        if not self.blocks.get(log_id):
+            return
+        plan, progress = sync_plan.decode_record(self.blocks[log_id])
+        if not progress or not progress["started"]:
+            return
+        operations = []
+        for change in plan["changes"]:
+            if not change["id"]:
+                operations.append(("games", change))
+            if change["delta"]:
+                operations.append(("daily", change))
+        table, change = operations[progress["started"] - 1]
+        game = m.planned_game(change)
+        game_id = next((key for key, props in self.tables["games"].items()
+                        if props["AppID"]["number"] == game.app_id), None)
+        if table == "games" and not game_id:
+            self.add(table, m.build_game_properties(game, True, change["unrecord"]))
+        if table == "daily" and not any(a == game.app_id and d == plan["record_date"] for a, d, _ in self.daily()):
+            self.add(table, m.build_playtime_properties(game, change["delta"], plan["record_date"], game_id))
 
     def daily(self):
         return sorted((p["AppID"]["number"], p["Date"]["date"]["start"], p["DeltaMinutes"]["number"])
@@ -147,8 +189,16 @@ class RecoveryTest(unittest.TestCase):
                 with self.subTest(pos=pos, step=reference.writes[pos - 1], cut=cut):
                     db = Database()
                     db.stop = (cut, pos)
-                    with self.assertRaises((PowerLoss, RuntimeError)):
-                        db.sync()
+                    if cut == "timeout":
+                        # A committed write can be confirmed in the original run.
+                        try:
+                            db.sync()
+                        except m.Unconfirmed:
+                            pass
+                    else:
+                        with self.assertRaises(PowerLoss):
+                            db.sync()
+                        db.resolve_interrupted_create()
                     db.stop = None
                     db.sync()
                     db.sync()
@@ -170,6 +220,7 @@ class RecoveryTest(unittest.TestCase):
                     with self.assertRaises(PowerLoss):
                         db.sync()
                     db.stop = None
+                    db.resolve_interrupted_create()
                     if same_day:
                         db.sync("2027-01-01T14:00", (190, 120, 720))
                         self.assertEqual(db.daily(), reference.daily())
@@ -211,7 +262,7 @@ class RecoveryTest(unittest.TestCase):
         db.blocks["log-2"][0]["code"]["rich_text"][0]["text"]["content"] = "damaged"
         with self.assertRaises(ValueError):
             db.sync()
-        self.assertEqual(len(db.writes), 1)
+        self.assertTrue(all(t == "log" for _, t in db.writes))
 
     def test_bad_first_readback_never_writes_games(self):
         db = Database()
@@ -219,13 +270,14 @@ class RecoveryTest(unittest.TestCase):
 
         def corrupt(method, url, **kwargs):
             result = original(method, url, **kwargs)
-            if url.endswith("/children"):
+            if url.endswith("/children") and result.data["results"]:
                 result.data["results"][0]["code"]["rich_text"][0]["text"]["content"] += "!"
             return result
 
         with patch.object(db, "request", side_effect=corrupt), self.assertRaisesRegex(ValueError, "checksum"):
             db.sync()
-        self.assertEqual(db.writes, [("POST", "log")])
+        self.assertEqual(db.writes, [("POST", "log"), ("PATCH", "log")])
+        self.assertEqual(db.tables["log"]["log-2"]["ErrorNum"]["number"], 1)
         self.assertEqual(db.tables["log"]["log-2"]["Status"]["select"]["name"], "Running")
         db.sync()
         self.assertEqual(db.daily(), [(1, "2026-12-31", 60), (2, "2026-12-31", 30)])
@@ -248,7 +300,7 @@ class RecoveryTest(unittest.TestCase):
 
     def test_conflict_keeps_plan(self):
         db = Database()
-        db.stop = ("after", 3)
+        db.stop = ("after", 4)
         with self.assertRaises(PowerLoss):
             db.sync()
         db.tables["daily"]["daily-1"]["DeltaMinutes"]["number"] = 45
@@ -261,8 +313,8 @@ class RecoveryTest(unittest.TestCase):
         db = Database()
         db.sync()
         db.fail_query = "period"
-        with self.assertRaises(RuntimeError):
-            db.sync()
+        db.sync()
+        self.assertGreater(db.tables["log"]["log-3"]["ErrorNum"]["number"], 0)
         self.assertEqual(db.tables["summary"]["summary-1"]["TotalPlayTimeMinutes"]["number"], 90)
 
     def test_second_interruption_during_recovery(self):
@@ -273,6 +325,7 @@ class RecoveryTest(unittest.TestCase):
             db.stop = ("after", first)
             with self.assertRaises(PowerLoss):
                 db.sync()
+            db.resolve_interrupted_create()
             trial = deepcopy(db)
             trial.stop = None
             trial.sync()
@@ -282,6 +335,7 @@ class RecoveryTest(unittest.TestCase):
                     resumed.stop = ("after", second)
                     with self.assertRaises(PowerLoss):
                         resumed.sync()
+                    resumed.resolve_interrupted_create()
                     resumed.stop = None
                     resumed.sync()
                     self.assertEqual(resumed.result(), ref.result())
@@ -303,6 +357,7 @@ class RecoveryTest(unittest.TestCase):
                 interrupted.stop = ("after", pos)
                 with self.assertRaises(PowerLoss):
                     interrupted.sync("2027-01-03T05:20", (190, 30, 620))
+                interrupted.resolve_interrupted_create()
                 interrupted.stop = None
                 interrupted.sync("2027-01-03T06:20", (190, 30, 620))
                 self.assertEqual(interrupted.result(), ref.result())
@@ -321,7 +376,7 @@ class RecoveryTest(unittest.TestCase):
         for kind in ("duplicate", "scope", "manual", "malformed"):
             with self.subTest(kind=kind):
                 db = Database()
-                db.stop = ("after", 3)
+                db.stop = ("after", 4)
                 with self.assertRaises(PowerLoss):
                     db.sync()
                 if kind == "duplicate":
@@ -334,7 +389,7 @@ class RecoveryTest(unittest.TestCase):
                     db.tables["log"]["log-2"]["Index"] = {"title": []}
                 with self.assertRaises(ValueError):
                     db.sync()
-                self.assertEqual(len(db.writes), 3)
+                self.assertTrue(all(table == "log" for _, table in db.writes[4:]))
 
     def test_expected_date_and_legacy_log(self):
         db = Database()
@@ -352,6 +407,7 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaises(PowerLoss):
             db.sync(totals=(100, 480, 481))
         db.stop = None
+        db.resolve_interrupted_create()
         db.sync(totals=(100, 580, 581))
         self.assertEqual(db.daily(), [(2, "2026-12-31", 480)])
         self.assertEqual(db.tables["games"]["games-3"]["UnrecordPlaytimeMinutes"]["number"], 481)
@@ -369,13 +425,13 @@ class RecoveryTest(unittest.TestCase):
             return result
 
         with patch.object(db, "request", side_effect=stale):
-            with self.assertRaises(RuntimeError):
-                db.sync()
-        self.assertEqual(db.tables["log"]["log-2"]["Status"]["select"]["name"], "Running")
+            db.sync()
+        self.assertEqual(db.tables["log"]["log-2"]["Status"]["select"]["name"], "Success")
+        self.assertGreater(db.tables["log"]["log-2"]["ErrorNum"]["number"], 0)
         db.sync()
         self.assertEqual(len(db.daily()), 2)
 
-    def test_missing_period_link_prevents_success_and_is_repaired(self):
+    def test_missing_period_link_warns_and_is_repaired(self):
         db = Database()
         original = db.request
 
@@ -386,9 +442,9 @@ class RecoveryTest(unittest.TestCase):
             return result
 
         with patch.object(db, "request", side_effect=drop_link):
-            with self.assertRaisesRegex(RuntimeError, "links not confirmed"):
-                db.sync()
-        self.assertEqual(db.tables["log"]["log-2"]["Status"]["select"]["name"], "Running")
+            db.sync()
+        self.assertEqual(db.tables["log"]["log-2"]["Status"]["select"]["name"], "Success")
+        self.assertGreater(db.tables["log"]["log-2"]["ErrorNum"]["number"], 0)
         db.sync()
         self.assertEqual(len(db.tables["period"]), 4)
         self.assertEqual(db.daily(), [(1, "2026-12-31", 60), (2, "2026-12-31", 30)])
@@ -441,10 +497,13 @@ class CompressedRecoveryTest(RecoveryTest):
 
     def setUp(self):
         super().setUp()
-        # These small plans fit in 1,700 bytes only after compression.
-        limit = patch.object(sync_plan, "MAX_BYTES", 1700)
-        limit.start()
-        self.addCleanup(limit.stop)
+        # Force the small fixture to take the real compression path, including progress.
+        original = sync_plan.request_size
+        def size(body):
+            if "children" in body and sync_plan.block_text(body["children"][0]).startswith(sync_plan.HEADER + "plain"):
+                return max(original(body), sync_plan.MAX_BYTES + 1)
+            return original(body)
+        self.enterContext(patch.object(sync_plan, "request_size", size))
 
 
 if __name__ == "__main__":
