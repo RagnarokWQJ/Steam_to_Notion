@@ -1,0 +1,58 @@
+name: Notion 展板工具
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 操作（安装展板不会生成年鉴）
+        type: choice
+        required: true
+        default: 新建六表和展板
+        options:
+          - 新建六表和展板
+          - 只建六表
+          - 用已有表另装展板
+          - 生成游戏年鉴
+      year:
+        description: 仅生成游戏年鉴时填写四位年份
+        type: string
+        required: false
+      apply:
+        description: 确认写入 Notion（默认只检查，云端不提供断点续装）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notion-dashboard
+  cancel-in-progress: false
+
+jobs:
+  dashboard:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.11"
+      - name: 安装依赖
+        run: python -m pip install -r requirements.txt
+      - name: 检查或生成展板
+        run: python -B dashboard/actions.py
+        env:
+          DASHBOARD_TASK: ${{ inputs.task }}
+          DASHBOARD_YEAR: ${{ inputs.year }}
+          DASHBOARD_APPLY: ${{ inputs.apply }}
+          NOTION_DASHBOARD_API_KEY: ${{ secrets.NOTION_DASHBOARD_API_KEY }}
+          NOTION_DASHBOARD_PARENT_PAGE: ${{ inputs.task != '生成游戏年鉴' && secrets.NOTION_DASHBOARD_PARENT_PAGE || '' }}
+          NOTION_REPORT_PAGE: ${{ inputs.task == '生成游戏年鉴' && secrets.NOTION_REPORT_PAGE || '' }}
+          NOTION_GAME_DATA_SOURCE_ID: ${{ (inputs.task == '用已有表另装展板' || inputs.task == '生成游戏年鉴') && secrets.NOTION_GAME_DATA_SOURCE_ID || '' }}
+          NOTION_PLAYTIME_DATA_SOURCE_ID: ${{ (inputs.task == '用已有表另装展板' || inputs.task == '生成游戏年鉴') && secrets.NOTION_PLAYTIME_DATA_SOURCE_ID || '' }}
+          NOTION_PERIOD_DATA_SOURCE_ID: ${{ (inputs.task == '用已有表另装展板' || inputs.task == '生成游戏年鉴') && secrets.NOTION_PERIOD_DATA_SOURCE_ID || '' }}
+          NOTION_SUMMARY_DATA_SOURCE_ID: ${{ (inputs.task == '用已有表另装展板' || inputs.task == '生成游戏年鉴') && secrets.NOTION_SUMMARY_DATA_SOURCE_ID || '' }}

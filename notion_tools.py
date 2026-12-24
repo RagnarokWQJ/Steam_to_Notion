@@ -39,6 +39,7 @@ COMPLETE_YEAR_PROPERTY_NAME = "CompleteYear"
 COMPLETE_MONTH_PROPERTY_NAME = "CompleteMonth"
 FULL_ACHIEVEMENT_YEAR_PROPERTY_NAME = "FullAchievementYear"
 FULL_ACHIEVEMENT_MONTH_PROPERTY_NAME = "FullAchievementMonth"
+FULL_ACHIEVEMENT_DATE = "全成就日期"
 PERIOD_TYPE_YEAR = "Year"
 PERIOD_TYPE_MONTH = "Month"
 ENTRY_DATE_PROPERTY_NAME = "入库日期"
@@ -94,21 +95,12 @@ class RequestResult:
 
 
 @dataclass
-class GamePageIndex:
-    """AppID keyed game page index and duplicate AppID set."""
-
-    app_id_to_page_id: dict[int, str]
-    duplicate_app_id_set: set[int]
-
-
-@dataclass
 class EntryDateRow:
     """CSV row prepared for entry date synchronization."""
 
     row_number: int
     game_name: str
     entry_date: str
-    row_data: dict[str, Any]
 
 
 @dataclass
@@ -311,28 +303,15 @@ def notion_request(
 ) -> RequestResult:
     """Send a Notion API request."""
 
+    if getattr(config, "dry_run", False) and method != "GET" and not (method == "POST" and url.endswith("/query")):
+        raise ValueError("Write attempted during a read-only preview.")
     return send_http_request(method, url, headers=notion_headers(config), json_body=json_body)
 
 
-def query_all_notion_pages(config: NotionConfig, data_source_id: str) -> Optional[list[dict[str, Any]]]:
-    """Query every page in one Notion data source or legacy database."""
+def query_all_notion_pages(config: NotionConfig, data_source_id: str) -> list[dict[str, Any]]:
+    """Read a complete data source. A 404 may mean the connection lacks access."""
 
-    data_source_url = f"https://api.notion.com/v1/data_sources/{data_source_id}/query"
-    database_url = f"https://api.notion.com/v1/databases/{data_source_id}/query"
-
-    page_list = query_all_notion_pages_from_url(config, data_source_url)
-    if page_list is not None:
-        return page_list
-
-    log_warning(
-        "Data source query failed. Retrying with legacy database query endpoint "
-        "in case the provided id is a database id."
-    )
-    return query_all_notion_pages_from_url(config, database_url)
-
-
-def query_all_notion_pages_from_url(config: NotionConfig, url: str) -> Optional[list[dict[str, Any]]]:
-    """Query all pages from a Notion query endpoint URL."""
+    url = f"https://api.notion.com/v1/data_sources/{data_source_id}/query"
 
     page_list: list[dict[str, Any]] = []
     seen = set()
@@ -345,8 +324,8 @@ def query_all_notion_pages_from_url(config: NotionConfig, url: str) -> Optional[
 
         result = notion_request(config, "POST", url, json_body=body)
         if not result.ok:
-            if not start_cursor and result.status_code == 404 and "/data_sources/" in url:
-                return None
+            if result.status_code == 404:
+                raise RuntimeError("Notion query failed (HTTP 404). Check the data source ID and connection access.")
             raise RuntimeError(f"Notion query failed (HTTP {result.status_code}).")
         rows, start_cursor = validate_query_page(result.data, seen)
         page_list.extend(rows)
@@ -484,18 +463,42 @@ def parse_notion_date_text(date_text: str) -> Optional[date]:
         return None
 
 
+def date_formula_ready(props, key, value):
+    """Do not treat a lagging date formula as an authoritative change to historical counts."""
+    prefix = key.removesuffix("Year").removesuffix("Month")
+    source = {"Buy": ENTRY_DATE_PROPERTY_NAME, "Complete": "通关日期", "FullAchievement": FULL_ACHIEVEMENT_DATE}[prefix]
+    if source not in props:
+        # Legacy libraries can have formulas alone. An unavailable optional date cannot prove a reset.
+        return source != FULL_ACHIEVEMENT_DATE or bool(value)
+    cell = props[source]
+    if not isinstance(cell, dict) or cell.get("type") != "date" or "date" not in cell:
+        return False
+    raw = cell["date"]
+    if raw is None:
+        return value is None
+    start = raw.get("start") if isinstance(raw, dict) else None
+    if not isinstance(start, str):
+        return False
+    try:
+        day = date.fromisoformat(start[:10]).isoformat()
+    except ValueError:
+        return False
+    return value == day[:4 if key.endswith("Year") else 7]
+
+
 def get_notion_formula_value_text(property_map: dict[str, Any], property_name: str) -> Optional[str]:
     """Read a Notion formula result as text."""
 
-    formula_value = property_map.get(property_name, {}).get("formula")
+    cell = property_map.get(property_name)
+    formula_value = cell.get("formula") if isinstance(cell, dict) else None
     if not isinstance(formula_value, dict):
         return None
 
     formula_type = formula_value.get("type")
     if formula_type == "number":
         number_value = formula_value.get("number")
-        if isinstance(number_value, (int, float)):
-            if float(number_value).is_integer():
+        if type(number_value) in (int, float):
+            if type(number_value) is int or number_value.is_integer():
                 return str(int(number_value))
             return str(number_value)
         return None
@@ -516,7 +519,7 @@ def get_notion_formula_year_text(property_map: dict[str, Any], property_name: st
     if formula_text is None:
         return None
 
-    if len(formula_text) == 4 and formula_text.isdigit():
+    if len(formula_text) == 4 and formula_text.isascii() and formula_text.isdigit():
         return formula_text
 
     log_warning(f"Skipped invalid formula year. property={property_name}, value={formula_text}")
@@ -530,12 +533,12 @@ def get_notion_formula_month_text(property_map: dict[str, Any], property_name: s
     if formula_text is None:
         return None
 
-    if len(formula_text) == 7 and formula_text[4] == "-" and formula_text[:4].isdigit():
+    if len(formula_text) == 7 and formula_text.isascii() and formula_text[4] == "-" and formula_text[:4].isdigit():
         month_text = formula_text[5:]
         if month_text.isdigit() and 1 <= int(month_text) <= 12:
             return formula_text
 
-    if len(formula_text) == 6 and formula_text.isdigit():
+    if len(formula_text) == 6 and formula_text.isascii() and formula_text.isdigit():
         normalized_text = f"{formula_text[:4]}-{formula_text[4:]}"
         month_text = normalized_text[5:]
         if 1 <= int(month_text) <= 12:
@@ -620,43 +623,6 @@ def get_page_name(page: dict[str, Any]) -> Optional[str]:
         return None
 
     return get_notion_title(property_map, "Name")
-
-
-def build_game_page_index(game_page_list: list[dict[str, Any]]) -> GamePageIndex:
-    """Build an AppID to game page id index from game table pages."""
-
-    app_id_to_page_id: dict[int, str] = {}
-    duplicate_app_id_set: set[int] = set()
-
-    for page in game_page_list:
-        page_id = get_page_id(page)
-        if page_id is None:
-            log_warning("Skipped game page without page id.")
-            continue
-
-        app_id = get_page_app_id(page)
-        if app_id is None:
-            log_warning(f"Skipped game page without valid AppID. page_id={page_id}")
-            continue
-
-        if app_id in app_id_to_page_id:
-            duplicate_app_id_set.add(app_id)
-            log_error(
-                "Duplicate AppID found in game table. "
-                f"app_id={app_id}, first_page_id={app_id_to_page_id[app_id]}, "
-                f"duplicate_page_id={page_id}. Related playtime rows will be skipped."
-            )
-            continue
-
-        app_id_to_page_id[app_id] = page_id
-
-    for app_id in duplicate_app_id_set:
-        app_id_to_page_id.pop(app_id, None)
-
-    return GamePageIndex(
-        app_id_to_page_id=app_id_to_page_id,
-        duplicate_app_id_set=duplicate_app_id_set,
-    )
 
 
 def build_relation_property(game_page_id: str) -> dict[str, Any]:
@@ -829,103 +795,45 @@ def update_page_relation(config: NotionConfig, playtime_page_id: str, game_page_
     if result.ok and result.data.get("id") == playtime_page_id:
         return True
 
-    log_error(
-        "Failed to update playtime GameLogRelation. "
-        f"playtime_page_id={playtime_page_id}, game_page_id={game_page_id}, "
-        f"status={result.status_code}"
-    )
+    log_error(f"Failed to update playtime GameLogRelation (HTTP {result.status_code}).")
     return False
 
 
 def run_repair_relations(config: NotionConfig) -> None:
-    """Repair GameLogRelation values for every matching playtime history page."""
+    """Check every existing link before filling missing game relations."""
 
     if not config.game_data_source_id or not config.playtime_data_source_id:
-        log_error("Missing --game-data-source-id or --playtime-data-source-id.")
+        raise ValueError("Missing --game-data-source-id or --playtime-data-source-id.")
+
+    require_completed_sync(config)
+    games = steam_game_rows(query_all_notion_pages(config, config.game_data_source_id))
+    game_ids = {get_page_app_id(page): page["id"] for page in games}
+    playtime_pages = query_all_notion_pages(config, config.playtime_data_source_id)
+    pending = []
+    for index, page in enumerate(playtime_pages, start=1):
+        page_id = get_page_id(page)
+        game_id = game_ids.get(get_page_app_id(page))
+        if not page_id or not game_id:
+            raise ValueError(f"Check the page ID and matching game AppID for playtime row {index}.")
+        props = page["properties"]
+        relation = props.get(GAME_LOG_RELATION_PROPERTY_NAME)
+        if not isinstance(relation, dict) or "relation" not in relation:
+            raise ValueError("Missing GameLogRelation. Check the playtime data source.")
+        linked = get_notion_relation_id_list(props, GAME_LOG_RELATION_PROPERTY_NAME)
+        if not linked:
+            pending.append((page_id, game_id))
+        elif linked != [game_id]:
+            raise ValueError("Existing game link conflicts with AppID. Review it before repairing.")
+
+    log_info(f"Repair GameLogRelation: page_count={len(playtime_pages)}, planned_count={len(pending)}")
+    if config.dry_run or not pending:
         return
 
     require_completed_sync(config)
-    log_info("Starting repair-relations.")
-    game_page_list = query_all_notion_pages(config, config.game_data_source_id)
-    if game_page_list is None:
-        log_error(
-            "Failed to read game data source. "
-            "Check --game-data-source-id, integration permissions, and the Notion API key."
-        )
-        return
-
-    game_page_list = steam_game_rows(game_page_list)
-    playtime_page_list = query_all_notion_pages(config, config.playtime_data_source_id)
-    if playtime_page_list is None:
-        log_error(
-            "Failed to read playtime data source. "
-            "Check --playtime-data-source-id, integration permissions, and the Notion API key."
-        )
-        return
-
-    log_info(
-        "Loaded Notion pages for relation repair. "
-        f"game_page_count={len(game_page_list)}, "
-        f"playtime_page_count={len(playtime_page_list)}"
-    )
-    game_page_index = build_game_page_index(game_page_list)
-    updated_count = 0
-    skipped_count = 0
-    error_count = 0
-
-    for playtime_page in playtime_page_list:
-        playtime_page_id = get_page_id(playtime_page)
-        if playtime_page_id is None:
-            skipped_count += 1
-            log_warning("Skipped playtime page without page id.")
-            continue
-
-        app_id = get_page_app_id(playtime_page)
-        if app_id is None:
-            skipped_count += 1
-            log_warning(f"Skipped playtime page without valid AppID. page_id={playtime_page_id}")
-            continue
-
-        if app_id in game_page_index.duplicate_app_id_set:
-            skipped_count += 1
-            log_error(
-                "Skipped playtime page because game AppID is duplicated. "
-                f"app_id={app_id}, playtime_page_id={playtime_page_id}"
-            )
-            continue
-
-        game_page_id = game_page_index.app_id_to_page_id.get(app_id)
-        if game_page_id is None:
-            skipped_count += 1
-            log_warning(
-                "Skipped playtime page because no matching game page was found. "
-                f"app_id={app_id}, playtime_page_id={playtime_page_id}"
-            )
-            continue
-
-        linked = get_notion_relation_id_list(playtime_page["properties"], GAME_LOG_RELATION_PROPERTY_NAME)
-        if linked:
-            if linked != [game_page_id]:
-                raise ValueError("Existing game link conflicts with AppID. Review it before repairing.")
-            skipped_count += 1
-            continue
-        if update_page_relation(config, playtime_page_id, game_page_id):
-            updated_count += 1
-            log_info(
-                "Updated playtime GameLogRelation. "
-                f"app_id={app_id}, playtime_page_id={playtime_page_id}, game_page_id={game_page_id}"
-            )
-        else:
-            error_count += 1
-
-    log_info(
-        "Repair GameLogRelation summary: "
-        f"game_page_count={len(game_page_list)}, "
-        f"playtime_page_count={len(playtime_page_list)}, "
-        f"updated_count={updated_count}, "
-        f"skipped_count={skipped_count}, "
-        f"error_count={error_count}"
-    )
+    for updated, (page_id, game_id) in enumerate(pending):
+        if not update_page_relation(config, page_id, game_id):
+            raise RuntimeError(f"Relation repair stopped after {updated} confirmed updates.")
+    log_info(f"Repair GameLogRelation completed. updated_count={len(pending)}")
 
 
 def build_apply_template_body(template_id: str, erase_content: bool) -> dict[str, Any]:
@@ -952,66 +860,44 @@ def apply_template_to_page(
     body = build_apply_template_body(template_id, erase_content)
     result = notion_request(config, "PATCH", url, json_body=body)
 
-    if result.ok:
+    if result.ok and result.data.get("id") == page_id:
         return True
 
-    log_error(
-        "Failed to apply template to page. "
-        f"page_id={page_id}, template_id={template_id}, erase_content={erase_content}, "
-        f"status={result.status_code}"
-    )
+    log_error(f"Failed to confirm template request (HTTP {result.status_code}).")
     return False
 
 
 def run_apply_template(config: NotionConfig) -> None:
-    """Apply one Notion template to every page in one data source."""
+    """Submit a template for every page except in the protected sync log."""
 
-    if not config.data_source_id or not config.template_id:
-        log_error("Missing --data-source-id or --template-id.")
-        return
+    if not config.data_source_id or not config.template_id or not config.template_id.strip():
+        raise ValueError("Missing --data-source-id or --template-id.")
 
-    log_info(
-        "Starting apply-template. "
-        f"data_source_id={config.data_source_id}, template_id={config.template_id}, "
-        f"erase_content={config.erase_content}"
-    )
-    page_list = query_all_notion_pages(config, config.data_source_id)
-    if page_list is None:
-        log_error(
-            "Failed to read target data source. "
-            "Check --data-source-id, integration permissions, and the Notion API key."
-        )
-        return
+    log_id = os.environ.get("NOTION_SYNC_LOG_DATA_SOURCE_ID", "")
+    if log_id and config.data_source_id.replace("-", "").lower() == log_id.replace("-", "").lower():
+        raise ValueError("Cannot apply a template to the sync log.")
 
-    log_info(f"Loaded target pages for template apply. page_count={len(page_list)}")
-    updated_count = 0
-    skipped_count = 0
-    error_count = 0
-
-    for page in page_list:
+    pages = query_all_notion_pages(config, config.data_source_id)
+    page_ids = []
+    for page in pages:
+        props = page.get("properties")
         page_id = get_page_id(page)
-        if page_id is None:
-            skipped_count += 1
-            log_warning("Skipped target page without page id.")
-            continue
+        if not page_id or not isinstance(props, dict):
+            raise ValueError("Incomplete template target. No changes made.")
+        if {"Index", "DateTime", "Mode", "Status", "ErrorNum"}.issubset(props):
+            raise ValueError("Cannot apply a template to the sync log.")
+        page_ids.append(page_id)
+    if len(set(page_ids)) != len(page_ids):
+        raise ValueError("Duplicate template target. No changes made.")
 
-        if apply_template_to_page(config, page_id, config.template_id, config.erase_content):
-            updated_count += 1
-            log_info(
-                "Applied template to page. "
-                f"page_id={page_id}, template_id={config.template_id}, erase_content={config.erase_content}"
-            )
-        else:
-            error_count += 1
+    log_info(f"Apply template: planned_count={len(page_ids)}, erase_content={config.erase_content}")
+    if config.dry_run:
+        return
 
-    log_info(
-        "Apply template summary: "
-        f"page_count={len(page_list)}, "
-        f"updated_count={updated_count}, "
-        f"skipped_count={skipped_count}, "
-        f"error_count={error_count}, "
-        f"erase_content={config.erase_content}"
-    )
+    for accepted, page_id in enumerate(page_ids):
+        if not apply_template_to_page(config, page_id, config.template_id, config.erase_content):
+            raise RuntimeError(f"Stopped after {accepted} accepted requests. Check the pages before retrying.")
+    log_info(f"Template requests accepted: {len(page_ids)}. Check the resulting content in Notion.")
 
 
 def parse_entry_date(date_text: str) -> Optional[str]:
@@ -1073,12 +959,6 @@ def normalize_game_name_for_entry_date_match(game_name: str) -> str:
     return name_without_parentheses.strip()
 
 
-def format_csv_row(row: EntryDateRow) -> str:
-    """Format a CSV row for detailed logs."""
-
-    return f"row_number={row.row_number}, row_data={row.row_data}"
-
-
 def normalize_csv_cell(value: Any) -> str:
     """Normalize one CSV cell value to stripped text."""
 
@@ -1092,37 +972,17 @@ def load_entry_date_csv(config: NotionConfig) -> dict[str, EntryDateRow]:
     """Load valid entry date rows from a CSV file keyed by game name."""
 
     if not config.csv_file_path:
-        log_error("Missing --csv-file-path.")
-        return {}
+        raise ValueError("Missing --csv-file-path.")
 
-    log_info(
-        "Loading entry date CSV. "
-        f"path={config.csv_file_path}, game_name_column={config.game_name_column}, "
-        f"entry_date_column={config.entry_date_column}"
-    )
     row_by_game_name: dict[str, EntryDateRow] = {}
     conflict_game_name_set: set[str] = set()
 
     try:
         with open(config.csv_file_path, "r", encoding="utf-8-sig", newline="") as csv_file:
-            reader = csv.DictReader(csv_file)
-            if reader.fieldnames is None:
-                log_error(f"CSV file has no header row. path={config.csv_file_path}")
-                return {}
-
-            if config.game_name_column not in reader.fieldnames:
-                log_error(
-                    "CSV file is missing game name column. "
-                    f"path={config.csv_file_path}, column={config.game_name_column}"
-                )
-                return {}
-
-            if config.entry_date_column not in reader.fieldnames:
-                log_error(
-                    "CSV file is missing entry date column. "
-                    f"path={config.csv_file_path}, column={config.entry_date_column}"
-                )
-                return {}
+            reader = csv.DictReader(csv_file, strict=True)
+            for column in (config.game_name_column, config.entry_date_column):
+                if not reader.fieldnames or reader.fieldnames.count(column) != 1:
+                    raise ValueError(f"Missing or duplicate CSV column: {column}")
 
             for row_number, row_data in enumerate(reader, start=2):
                 row = parse_entry_date_csv_row(config, row_number, row_data)
@@ -1140,14 +1000,11 @@ def load_entry_date_csv(config: NotionConfig) -> dict[str, EntryDateRow]:
 
                 conflict_game_name_set.add(row.game_name)
                 row_by_game_name.pop(row.game_name, None)
-                log_error(
-                    "Skipped CSV game because duplicate rows contain different entry dates. "
-                    f"game_name={row.game_name}, first_row={format_csv_row(existing_row)}, "
-                    f"conflict_row={format_csv_row(row)}"
+                log_warning(
+                    f"Skipped conflicting CSV entry dates at rows {existing_row.row_number} and {row_number}."
                 )
-    except OSError as error:
-        log_error(f"Failed to read CSV file. path={config.csv_file_path}, reason={error}")
-        return {}
+    except (OSError, UnicodeError, csv.Error) as error:
+        raise ValueError(f"Cannot read the CSV file ({type(error).__name__}). Check its path and UTF-8 format.") from None
 
     log_info(
         "Loaded valid CSV entry date rows. "
@@ -1166,31 +1023,17 @@ def parse_entry_date_csv_row(
     raw_game_name = normalize_csv_cell(row_data.get(config.game_name_column))
     game_name = normalize_game_name_for_entry_date_match(raw_game_name)
     raw_entry_date = normalize_csv_cell(row_data.get(config.entry_date_column))
-    log_row = EntryDateRow(row_number=row_number, game_name=game_name, entry_date="", row_data=dict(row_data))
 
-    if not game_name:
-        log_warning(f"Skipped CSV row without game name. {format_csv_row(log_row)}")
-        return None
-
-    if not raw_entry_date:
-        log_warning(f"Skipped CSV row without entry date. {format_csv_row(log_row)}")
+    if not game_name or not raw_entry_date:
+        log_warning(f"Skipped CSV row {row_number} without a game name or entry date.")
         return None
 
     entry_date = parse_entry_date(raw_entry_date)
     if entry_date is None:
-        log_error(
-            "Skipped CSV row with invalid entry date. "
-            "expected_format='YYYY 年 M 月 D 日' or 'D Mon YYYY', "
-            f"value={raw_entry_date}, {format_csv_row(log_row)}"
-        )
+        log_warning(f"Skipped CSV row {row_number}. Expected 'YYYY 年 M 月 D 日' or 'D Mon YYYY'.")
         return None
 
-    return EntryDateRow(
-        row_number=row_number,
-        game_name=game_name,
-        entry_date=entry_date,
-        row_data=dict(row_data),
-    )
+    return EntryDateRow(row_number=row_number, game_name=game_name, entry_date=entry_date)
 
 
 def build_game_name_to_page_id_list(page_list: list[dict[str, Any]]) -> dict[str, list[str]]:
@@ -1206,12 +1049,12 @@ def build_game_name_to_page_id_list(page_list: list[dict[str, Any]]) -> dict[str
 
         game_name = get_page_name(page)
         if game_name is None:
-            log_warning(f"Skipped game page without Name during entry date sync. page_id={page_id}")
+            log_warning("Skipped game page without Name during entry date sync.")
             continue
 
         normalized_game_name = normalize_game_name_for_entry_date_match(game_name)
         if not normalized_game_name:
-            log_warning(f"Skipped game page with empty normalized Name during entry date sync. page_id={page_id}")
+            log_warning("Skipped game page with empty normalized Name during entry date sync.")
             continue
 
         game_name_to_page_id_list.setdefault(normalized_game_name, []).append(page_id)
@@ -1219,7 +1062,7 @@ def build_game_name_to_page_id_list(page_list: list[dict[str, Any]]) -> dict[str
     return game_name_to_page_id_list
 
 
-def update_entry_date(config: NotionConfig, page_id: str, game_name: str, entry_date: str) -> bool:
+def update_entry_date(config: NotionConfig, page_id: str, entry_date: str) -> bool:
     """Update one Notion game page's 入库日期 property."""
 
     url = f"https://api.notion.com/v1/pages/{page_id}"
@@ -1234,89 +1077,45 @@ def update_entry_date(config: NotionConfig, page_id: str, game_name: str, entry_
     }
     result = notion_request(config, "PATCH", url, json_body=body)
 
-    if result.ok:
+    if result.ok and result.data.get("id") == page_id:
         return True
 
-    log_error(
-        "Failed to update game entry date. "
-        f"page_id={page_id}, game_name={game_name}, entry_date={entry_date}, "
-        f"status={result.status_code}"
-    )
+    log_error(f"Failed to confirm game entry date (HTTP {result.status_code}).")
     return False
 
 
 def run_sync_entry_dates(config: NotionConfig) -> None:
-    """Sync CSV entry dates into the Notion game data source by exact game name."""
+    """Match CSV entry dates against Steam pages only."""
 
     if not config.data_source_id:
-        log_error("Missing --data-source-id.")
+        raise ValueError("Missing --data-source-id.")
+
+    rows = load_entry_date_csv(config)
+    if not rows:
+        raise ValueError("No valid CSV entry date rows. Nothing was updated.")
+
+    pages = steam_game_rows(query_all_notion_pages(config, config.data_source_id))
+    pages_by_name = build_game_name_to_page_id_list(pages)
+    pending = []
+    missing_count = 0
+    for row in rows.values():
+        page_ids = pages_by_name.get(row.game_name, [])
+        if not page_ids:
+            missing_count += 1
+            log_warning(f"No matching Steam page for CSV row {row.row_number}.")
+        elif len(page_ids) > 1:
+            log_warning(f"CSV row {row.row_number} matches {len(page_ids)} Steam pages. All will be targeted.")
+        for page_id in page_ids:
+            pending.append((page_id, row))
+
+    log_info(f"Sync entry dates: planned_count={len(pending)}, missing_count={missing_count}")
+    if config.dry_run:
         return
 
-    log_info(
-        "Starting sync-entry-dates. "
-        f"data_source_id={config.data_source_id}, csv_file_path={config.csv_file_path}"
-    )
-    row_by_game_name = load_entry_date_csv(config)
-    if not row_by_game_name:
-        log_warning("No valid CSV entry date rows were loaded. Nothing was updated.")
-        return
-
-    page_list = query_all_notion_pages(config, config.data_source_id)
-    if page_list is None:
-        log_error(
-            "Failed to read target game data source. "
-            "Check --data-source-id, integration permissions, and the Notion API key."
-        )
-        return
-
-    page_list = steam_game_rows(page_list)
-    log_info(
-        "Loaded Notion game pages for entry date sync. "
-        f"notion_page_count={len(page_list)}, csv_game_count={len(row_by_game_name)}"
-    )
-    game_name_to_page_id_list = build_game_name_to_page_id_list(page_list)
-    updated_count = 0
-    missing_row_list: list[EntryDateRow] = []
-    error_count = 0
-
-    for game_name in sorted(row_by_game_name):
-        row = row_by_game_name[game_name]
-        page_id_list = game_name_to_page_id_list.get(game_name, [])
-        if not page_id_list:
-            missing_row_list.append(row)
-            continue
-
-        for page_id in page_id_list:
-            if update_entry_date(config, page_id, game_name, row.entry_date):
-                updated_count += 1
-                log_info(
-                    "Updated game entry date. "
-                    f"game_name={game_name}, page_id={page_id}, entry_date={row.entry_date}"
-                )
-            else:
-                error_count += 1
-
-    log_info(
-        "Sync entry dates summary: "
-        f"csv_game_count={len(row_by_game_name)}, "
-        f"notion_page_count={len(page_list)}, "
-        f"updated_count={updated_count}, "
-        f"missing_count={len(missing_row_list)}, "
-        f"error_count={error_count}"
-    )
-    print_unmatched_entry_date_rows(missing_row_list)
-
-
-def print_unmatched_entry_date_rows(missing_row_list: list[EntryDateRow]) -> None:
-    """Print unmatched CSV rows after the entry date sync summary."""
-
-    if not missing_row_list:
-        log_info("No unmatched CSV entry date rows.")
-        return
-
-    log_warning("Unmatched CSV entry date rows:")
-    for row in missing_row_list:
-        log_warning(f"  {format_csv_row(row)}")
+    for updated, (page_id, row) in enumerate(pending):
+        if not update_entry_date(config, page_id, row.entry_date):
+            raise RuntimeError(f"CSV row {row.row_number} failed after {updated} confirmed updates.")
+    log_info(f"Sync entry dates completed. updated_count={len(pending)}")
 
 
 def parse_rebuild_game_page(page: dict[str, Any]) -> Optional[RebuildGamePage]:
@@ -2164,7 +1963,8 @@ def check_rebuild_sources(config, game_rows, daily_rows, period_rows, summary_ro
     seen = set()
     for row, record in zip(daily_rows, records):
         props = row["properties"]
-        key = (record.app_id, record.record_date, record.delta_minutes, get_notion_number(props, "TotalPlaytimeMinutes"))
+        # Daily synchronization identifies a record by game and date, even if the minutes disagree.
+        key = (record.app_id, record.record_date)
         if (not record.record_date or key in seen or get_notion_relation_id_list(
                 props, GAME_LOG_RELATION_PROPERTY_NAME) not in ([], [record.game_page.page_id])):
             raise ValueError("Ambiguous daily history. Verify dates, duplicate rows and game links.")
@@ -2192,9 +1992,13 @@ def check_rebuild_sources(config, game_rows, daily_rows, period_rows, summary_ro
                              ("FullAchievement", FULL_ACHIEVEMENT_GAME_NUM_PROPERTY_NAME)):
             for suffix, parse in (("Year", get_notion_formula_year_text), ("Month", get_notion_formula_month_text)):
                 key = group + suffix
-                formula = props.get(key, {}).get("formula") or {}
+                cell = props.get(key)
+                formula = cell.get("formula") if isinstance(cell, dict) else None
                 kind = formula.get("type") if isinstance(formula, dict) else None
-                if kind not in ("number", "string") or (formula.get(kind) not in (None, "") and not parse(props, key)):
+                value = parse(props, key)
+                if (kind not in ("number", "string") or kind not in formula
+                        or (formula[kind] not in (None, "") and not value)
+                        or not date_formula_ready(props, key, value)):
                     skipped_fields.add(field)
     if skipped_fields:
         log_warning(f"Optional formulas unavailable. Preserving {sorted(skipped_fields)}.")
@@ -2227,12 +2031,7 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
         or not config.period_data_source_id
         or not config.summary_data_source_id
     ):
-        log_error(
-            "Missing required data source id. "
-            "Need --game-data-source-id, --playtime-data-source-id, "
-            "--period-data-source-id, and --summary-data-source-id."
-        )
-        return
+        raise ValueError("Rebuild requires the game, playtime, period and summary data source IDs.")
 
     log_info(
         "Starting rebuild-derived-stats. "
@@ -2244,15 +2043,6 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
     playtime_page_list = query_all_notion_pages(config, config.playtime_data_source_id)
     period_page_list = query_all_notion_pages(config, config.period_data_source_id)
     summary_page_list = query_all_notion_pages(config, config.summary_data_source_id)
-    if (
-        game_page_list is None
-        or playtime_page_list is None
-        or period_page_list is None
-        or summary_page_list is None
-    ):
-        log_error("Failed to load all required Notion data sources. Rebuild was not run.")
-        return
-
     game_page_list = steam_game_rows(game_page_list)
     stats = RebuildStats()
     game_index = build_rebuild_game_index(game_page_list)
@@ -2320,16 +2110,12 @@ def run_rebuild_derived_stats(config: NotionConfig) -> None:
     )
 
 
-def load_notion_config(argument: argparse.Namespace) -> Optional[NotionConfig]:
+def load_notion_config(argument: argparse.Namespace) -> NotionConfig:
     """Load Notion configuration from arguments and environment variables."""
 
-    notion_api_key = argument.notion_api_key or os.environ.get("NOTION_API_KEY")
+    notion_api_key = (argument.notion_api_key or os.environ.get("NOTION_API_KEY") or "").strip()
     if not notion_api_key and argument.command:
-        log_error(
-            "Missing Notion API key. Set NOTION_API_KEY in the environment "
-            "or pass --notion-api-key."
-        )
-        return None
+        raise ValueError("Missing Notion API key. Set NOTION_API_KEY in the environment.")
 
     notion_version = (
         argument.notion_version
@@ -2337,7 +2123,7 @@ def load_notion_config(argument: argparse.Namespace) -> Optional[NotionConfig]:
         or NOTION_VERSION_DEFAULT
     )
     return NotionConfig(
-        notion_api_key=notion_api_key or "",
+        notion_api_key=notion_api_key,
         notion_version=notion_version,
         command=argument.command,
         game_data_source_id=getattr(argument, "game_data_source_id", None),
@@ -2359,6 +2145,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
     common_parser = argparse.ArgumentParser(add_help=False)
     common_parser.add_argument("--notion-api-key", default=None, help="Override NOTION_API_KEY.")
+    common_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the target pages and planned changes without writing to Notion.",
+    )
     common_parser.add_argument(
         "--notion-version",
         default=None,
@@ -2409,11 +2200,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     rebuild_parser.add_argument("--period-data-source-id", required=True)
     rebuild_parser.add_argument("--summary-data-source-id", required=True)
     rebuild_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print planned changes without writing to Notion.",
-    )
-    rebuild_parser.add_argument(
         "--keep-extra-period-stats",
         action="store_true",
         help="Accepted for older commands. Unmatched periods always stop the rebuild without archiving.",
@@ -2426,8 +2212,8 @@ def run_command(argument: argparse.Namespace, parser: argparse.ArgumentParser) -
     """Run the selected command."""
 
     config = load_notion_config(argument)
-    if config is None:
-        return
+    if config.dry_run:
+        log_info("[DRY-RUN] Read-only preview. No Notion pages will be changed.")
 
     if not config.command:
         parser.print_help()
@@ -2449,7 +2235,7 @@ def run_command(argument: argparse.Namespace, parser: argparse.ArgumentParser) -
         run_rebuild_derived_stats(config)
         return
 
-    log_error(f"Unknown command: {config.command}")
+    raise ValueError(f"Unknown command: {config.command}")
 
 
 def main(argument_list: Optional[Sequence[str]] = None) -> None:

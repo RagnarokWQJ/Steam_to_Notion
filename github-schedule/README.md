@@ -10,8 +10,8 @@
 
 ### 切换前检查
 
-1. 新用户先按[创建自己的 Fork](../cloudflare/README.md#创建并配置自己的-fork)、[在 Notion 手动建表](../NOTION.md)、[配置密钥并首次手动同步](../cloudflare/README.md#首次手动同步)完成基础配置，在 Notion 核对 `Initial / Success` 和游戏数。只选本方案可跳过 Worker、推送和 GitHub 个人访问令牌配置。
-2. 已有用户保留原来的仓库密钥和 Notion 记录。旧 Fork 先看[升级说明](../cloudflare/README.md#同步上游更新)。若已有 `schedule:`，检查现有规则即可，不要重复插入。
+1. 按[首次安装](../cloudflare/README.md#第一次部署)复制完整模板，创建自己的 Fork，完成 Notion 连接授权和五张表的数据源配置。手动同步后，在 C「更新记录」核对 `Initial / Success` 和游戏数。如果已经有 Steam 密钥或自己的关联域名，可跳过创建 Worker 的步骤。此方案无需配置微信或 GitHub 个人访问令牌。
+2. 已经完成首次同步就保留仓库密钥和 Notion 记录。要更新代码，见[同步上游更新](../MAINTENANCE.md#同步上游更新)。若已有 `schedule:`，检查原有规则即可。
 3. 已配置 Cloudflare 的用户，等本轮同步和微信检查结束后，在 **Workers 和 Pages → 自己的 Worker → 设置 → 触发事件 → Cron 触发器** 记下并删除生产环境的这条定时规则。保留 Worker、代码和密钥，以后可再切回。规则变更[可能需要约 15 分钟生效](https://developers.cloudflare.com/workers/configuration/cron-triggers/)，请避开触发时段。
 
 ### 用网页修改三行配置
@@ -25,7 +25,7 @@
       timezone: "Asia/Shanghai"
 ```
 
-3. 这个示例是**每天北京时间 05:20**。这里已指定 `Asia/Shanghai`，直接填北京时间，第一项是分钟、第二项是小时。例如每天 04:35 就改为 `35 4 * * *`。Cloudflare 使用 UTC，切换时需要重新换算，不能原样搬用它的时间。
+3. 这个示例是**每天北京时间 05:20**。这里已指定 `Asia/Shanghai`，直接填北京时间，第一项是分钟、第二项是小时。例如每天 04:35 就改为 `35 4 * * *`。其他地区请在提交前按[当地时区](#在其他时区运行)替换 `Asia/Shanghai`。Cloudflare 使用 UTC，切换时需要重新换算，不能原样搬用它的时间。
 4. 对照下面的文件开头，`schedule:` 和 `workflow_dispatch:` 应上下对齐。保留原有日期输入框和后面的 `permissions:`、`concurrency:`、`jobs:` 等所有内容。**下面只供对照，不要用它覆盖整个文件。**
 
 ```yaml
@@ -46,13 +46,25 @@ on:
 5. 点 **Commit changes…（提交更改）**，填一行说明，例如「启用 GitHub 每日定时」。选择直接提交到 `main`，再点 **Commit changes**。如果仓库要求通过拉取请求，合并进默认分支后才生效。
 6. 回到 **Actions → Steam to Notion Sync**，若有 **Enable workflow（启用工作流）** 则点击。左侧若显示黄色或红色警告，打开看有无 `Invalid workflow file`，优先检查缩进。确认 **Run workflow** 仍可见。
 
+### 在其他时区运行
+
+如果希望按所在地每天 05:20 运行，保留 `cron: "20 5 * * *"`，仅把 `timezone` 改成当地的 [IANA 时区名称](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，例如 `America/New_York`、`Europe/London` 或 `Asia/Tokyo`。以纽约为例，用下面三行**替换**原来的定时设置，只留一条规则。
+
+```yaml
+  schedule:
+    - cron: "20 5 * * *"
+      timezone: "America/New_York"
+```
+
+GitHub 按指定城市的当地时间处理夏令时，省略 `timezone` 时默认按 UTC。建议避开换季时会跳过或重复的凌晨时段。只想跟北京时间同时运行就保留 `Asia/Shanghai`。修改触发时区后，程序依然[按北京时间划分记账日](../cloudflare/README.md#在其他时区设置触发时间)。手动触发的日期框仍留空。
+
 ### 如何确认已经生效
 
-等下一次定时到来后打开 **Actions → Steam to Notion Sync**。应看到事件 **Scheduled（定时）**，点进去检查任务结果，再看 Notion 当天的 `Daily / Success` 和 `ErrorNum = 0`。如果当天已经完成过初始化或每日记账，新任务会显示 `SameDayRepeat`。网页手动运行仅能验证脚本可用，不能验证定时已生效。
+等下一次定时到来后打开 **Actions → Steam to Notion Sync**。应看到事件 **Scheduled（定时）**，点进去检查任务结果，再按北京时间查 Notion 当天的 `Daily / Success` 和 `ErrorNum = 0`。如果当天已经完成过初始化或每日记账，新任务会显示 `SameDayRepeat`。网页手动运行仅能验证脚本可用，不能验证定时已生效。
 
 GitHub 只在默认分支上运行定时任务。高负载时任务可能延迟或被丢弃。公开仓库的 Fork 默认不启用定时工作流，连续 60 天没有仓库活动时，定时工作流也会被停用。参见 [GitHub 定时规则](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)和[启用工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)。
 
-**以后每次 Sync fork 更新后**，请回到自己的 `main` 检查新增的三行是否保留。旧版 `DISABLE_GITHUB_SCHEDULE` 在新版里不起作用。
+**每次 Sync fork 更新后**，请回到自己的 `main` 检查新增的三行是否保留。
 
 ## 可选的每周保活
 
@@ -66,7 +78,7 @@ GitHub 只在默认分支上运行定时任务。高负载时任务可能延迟�
 
 ## 切回 Cloudflare
 
-1. 按[默认部署指南](../cloudflare/README.md#登录-cloudflare)准备生产 Worker 和微信，暂不添加 Cron。等 GitHub 现有同步结束，确认没有未完成的计划。
+1. 按[创建空白 Worker](../cloudflare/README.md#登录-cloudflare)和[配置生产环境](../cloudflare/README.md#准备-cloudflare-和触发权限)的步骤准备 Worker，可按需开启微信日报，暂不添加 Cron。等 GitHub 现有同步结束，确认没有未完成的计划。
 2. 在自己 `main` 的 `.github/workflows/steam-to-notion.yml` 中只删除上面插入的三行（`schedule`、`cron` 和 `timezone`），保留 `on:`、`workflow_dispatch:` 及所有后续内容，提交更改。**不要停用 Steam to Notion Sync。**
 3. 如启用了保活，进入 **Actions → Repository Keepalive → … → Disable workflow（停用工作流）**。也可以移除自己复制到 `.github/workflows/` 中的保活文件。原有 `github-schedule/` 目录里的示例文件可以保留。
-4. 回到 Cloudflare [设置一条每日 Cron](../cloudflare/README.md#设置或修改自己的触发时间)，核对[第一次自动同步和微信](../cloudflare/README.md#确认第一次自动同步)。
+4. 回到 Cloudflare [设置一条每日 Cron](../cloudflare/README.md#设置或修改自己的触发时间)，核对[第一次自动同步](../cloudflare/README.md#确认第一次自动同步)。

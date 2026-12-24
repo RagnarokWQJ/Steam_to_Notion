@@ -5,3 +5,10 @@ __pycache__/
 .env.*
 .idea/
 .vscode/
+# Private artwork used by the local installer.
+/dashboard/dusk.png
+/dashboard/winter.png
+
+# Local tests and fixtures.
+/tests/
+/dashboard/test_*.py

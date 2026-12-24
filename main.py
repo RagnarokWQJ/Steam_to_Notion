@@ -105,6 +105,7 @@ class AchievementInfo:
 
     total_achievement: int
     achieved_achievement: int
+    full_date: Optional[str] = None
 
 
 @dataclass
@@ -183,6 +184,8 @@ class NotionGamePage:
     full_achievement_month: Optional[str]
     invalid_formulas: set = field(default_factory=set)
     pending_links: dict = field(default_factory=dict)
+    empty_full_date_id: Optional[str] = None
+    stale_formulas: set = field(default_factory=set)
 
 
 @dataclass
@@ -407,10 +410,12 @@ def send_http_request(
     headers: Optional[dict[str, str]] = None,
     json_body: Optional[dict[str, Any]] = None,
     query_param: Optional[dict[str, Any]] = None,
+    single_attempt: bool = False,
 ) -> RequestResult:
     read = method == "GET" or url.endswith("/query")
     host = url.split("/", 3)[2]
-    for attempt in range(1, MAX_RETRY_COUNT + 1):
+    attempts = 1 if single_attempt else MAX_RETRY_COUNT
+    for attempt in range(1, attempts + 1):
         if host in retry_budget.blocked_hosts:
             raise RateLimited("Service already throttled in this run.")
         timeout = REQUEST_TIMEOUT_SECONDS
@@ -426,7 +431,7 @@ def send_http_request(
                 timeout=timeout, allow_redirects=False,
             )
         except requests.RequestException as error:
-            if read and attempt < MAX_RETRY_COUNT and retry_budget.wait(attempt):
+            if read and attempt < attempts and retry_budget.wait(attempt):
                 continue
             return RequestResult(False, {}, None, type(error).__name__)
         finally:
@@ -452,7 +457,7 @@ def send_http_request(
                 return saved
             return RequestResult(True, {"id": saved_id}, status, "")
         limited = status == 429 and details.get("rate_limit_reason") != "public_api_request_blocked"
-        if attempt < MAX_RETRY_COUNT and (limited or (read and status in RETRY_STATUS_CODE_SET - {429})):
+        if attempt < attempts and (limited or (read and status in RETRY_STATUS_CODE_SET - {429})):
             wait = parse_retry_after(response.headers.get("Retry-After"), attempt)
             if retry_budget.wait(wait):
                 continue
@@ -853,7 +858,35 @@ def fetch_game_achievement_info(config: Config, steam_game: SteamGame) -> Option
     ):
         log_warning("Malformed achievement list. Existing values retained.")
         return None
-    return AchievementInfo(len(achievements), sum(item["achieved"] for item in achievements))
+    info = AchievementInfo(len(achievements), sum(item["achieved"] for item in achievements))
+    if info.total_achievement and info.achieved_achievement == info.total_achievement:
+        info.full_date = latest_unlock_date(config, steam_game.app_id, player_stats)
+    return info
+
+
+def latest_unlock_date(config, app_id, stats):
+    """An incomplete list or uncertain timestamp must not invalidate the achievement counts."""
+    items = stats["achievements"]
+    returned_app = stats.get("appid", app_id)
+    total = stats.get("total_count", len(items))
+    if (type(app_id) is not int or app_id <= 0 or not items or stats.get("error")
+            or str(stats.get("steamID", config.steam_id64)) != config.steam_id64
+            or type(returned_app) is not int or returned_app != app_id
+            or stats.get("has_more") or type(total) is not int or total != len(items)):
+        return None
+    names = set()
+    latest = 0
+    now = int(get_beijing_now().timestamp())
+    for item in items:
+        key = item.get("apiname")
+        stamp = item.get("unlocktime")
+        # Unix seconds only. Reject placeholders, pre-achievement dates and future unlocks.
+        if (not isinstance(key, str) or not key.strip() or key.strip() in names
+                or type(stamp) is not int or not 1167609600 <= stamp <= now):
+            return None
+        names.add(key.strip())
+        latest = max(latest, stamp)
+    return datetime.fromtimestamp(latest, BEIJING_TIMEZONE).date().isoformat()
 
 
 def read_pages(config, url, body=None):
@@ -977,6 +1010,14 @@ def build_notion_game_page_index(page_list: list[dict[str, Any]], stats: SyncSta
     return page_index
 
 
+def empty_full_date_id(props):
+    cell = props.get(notion_tools.FULL_ACHIEVEMENT_DATE)
+    if (isinstance(cell, dict) and cell.get("type") == "date" and "date" in cell
+            and cell["date"] is None and isinstance(cell.get("id"), str) and cell["id"].strip()):
+        return cell["id"]
+    return None
+
+
 def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
     """Parse one Notion game page."""
 
@@ -1014,6 +1055,7 @@ def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
         full_achievement_year=get_notion_formula_year_text(property_map, FULL_ACHIEVEMENT_YEAR_PROPERTY_NAME),
         full_achievement_month=get_notion_formula_month_text(property_map, FULL_ACHIEVEMENT_MONTH_PROPERTY_NAME),
     )
+    game.empty_full_date_id = empty_full_date_id(property_map)
     for key, attr in ((MONTH_SUMMARY_RELATION_PROPERTY_NAME, "month_summary_page_id_list"),
                       (YEAR_SUMMARY_RELATION_PROPERTY_NAME, "year_summary_page_id_list")):
         prop = property_map.get(key, {})
@@ -1030,10 +1072,14 @@ def parse_notion_game_page(page: dict[str, Any]) -> Optional[NotionGamePage]:
         (FULL_ACHIEVEMENT_YEAR_PROPERTY_NAME, game.full_achievement_year),
         (FULL_ACHIEVEMENT_MONTH_PROPERTY_NAME, game.full_achievement_month),
     ):
-        formula = property_map.get(prop, {}).get("formula") or {}
+        cell = property_map.get(prop)
+        formula = cell.get("formula") if isinstance(cell, dict) else None
         kind = formula.get("type") if isinstance(formula, dict) else None
-        if kind not in ("number", "string") or (formula.get(kind) not in ("", None) and not value):
+        if (kind not in ("number", "string") or kind not in formula
+                or (formula[kind] not in ("", None) and not value)):
             game.invalid_formulas.add(prop)
+        elif not notion_tools.date_formula_ready(property_map, prop, value):
+            game.stale_formulas.add(prop)
     return game
 
 
@@ -1139,15 +1185,16 @@ def get_notion_formula_month_text(property_map: dict[str, Any], property_name: s
 def get_notion_formula_value_text(property_map: dict[str, Any], property_name: str) -> Optional[str]:
     """Read a Notion formula result as text."""
 
-    formula_value = property_map.get(property_name, {}).get("formula")
+    cell = property_map.get(property_name)
+    formula_value = cell.get("formula") if isinstance(cell, dict) else None
     if not isinstance(formula_value, dict):
         return None
 
     formula_type = formula_value.get("type")
     if formula_type == "number":
         number_value = formula_value.get("number")
-        if isinstance(number_value, (int, float)):
-            if float(number_value).is_integer():
+        if type(number_value) in (int, float):
+            if type(number_value) is int or number_value.is_integer():
                 return str(int(number_value))
             return str(number_value).strip()
         return None
@@ -1187,7 +1234,7 @@ def normalize_formula_month_text(value_text: str, property_name: str) -> Optiona
     if is_valid_month_text(value_text):
         return value_text
 
-    if len(value_text) == 6 and value_text.isdigit():
+    if len(value_text) == 6 and value_text.isascii() and value_text.isdigit():
         normalized_text = f"{value_text[:4]}-{value_text[4:]}"
         if is_valid_month_text(normalized_text):
             return normalized_text
@@ -1781,6 +1828,7 @@ def sync_summary_count_fields(config, games, periods, blocked, uncertain):
         uncertain.discard("summary:" + text)
     counts = build_summary_count_map(list(games.values()), periods)
     invalid_formulas = set().union(*(g.invalid_formulas for g in games.values()))
+    stale_formulas = set().union(*(g.stale_formulas for g in games.values()))
     formula_fields = {NEW_GAME_NUM_PROPERTY_NAME: "Buy", COMPLETE_GAME_NUM_PROPERTY_NAME: "Complete",
                       FULL_ACHIEVEMENT_GAME_NUM_PROPERTY_NAME: "FullAchievement"}
     changes = {}
@@ -1798,8 +1846,10 @@ def sync_summary_count_fields(config, games, periods, blocked, uncertain):
         for name, prefix in formula_fields.items():
             if prefix + kind in invalid_formulas:
                 fields.pop(name)
-                if old[name]["number"]:
+                if old[name]["number"] and name != FULL_ACHIEVEMENT_GAME_NUM_PROPERTY_NAME:
                     issues.add(text)
+            elif prefix + kind in stale_formulas:
+                fields.pop(name)
         if (not config.notion_period_data_source_id or target.played_game_count < previous.played_game_count
                 or target.total_playtime_minutes < previous.total_playtime_minutes):
             if config.notion_period_data_source_id:
@@ -2064,13 +2114,13 @@ def normalize_summary_key(period_type: str, period_text: str) -> Optional[tuple[
 def is_valid_year_text(text: str) -> bool:
     """Return true when text is a YYYY year value."""
 
-    return len(text) == 4 and text.isdigit()
+    return len(text) == 4 and text.isascii() and text.isdigit()
 
 
 def is_valid_month_text(text: str) -> bool:
     """Return true when text is a YYYY-MM month value."""
 
-    if len(text) != 7 or text[4] != "-":
+    if len(text) != 7 or not text.isascii() or text[4] != "-":
         return False
 
     year_text = text[:4]
@@ -2265,8 +2315,12 @@ def make_plan(config, state, now, games, steam_games):
             delta = game.total_playtime_minutes - (before or 0)
         if delta:
             stats.created_playtime_record_count += 1
+        # Keep optional dates out of the frozen V2 plan, including its read-back comparison.
+        snapshot = asdict(game)
+        if snapshot["achievement_info"] is not None:
+            snapshot["achievement_info"].pop("full_date")
         changes.append({
-            "game": asdict(game), "id": old.page_id if old else None, "before": before,
+            "game": snapshot, "id": old.page_id if old else None, "before": before,
             "unrecord_before": old.unrecord_playtime_minutes if old else None,
             "unrecord": unrecord, "delta": delta,
         })
@@ -2837,7 +2891,63 @@ def sync_derived(config, games, tasks, previous, resuming):
     return max(issues, len(failed), len(uncertain)), failed + sorted(uncertain)
 
 
-def finish_plan(config, plan, page_id, progress, games, previous, *, resuming=False):
+def fill_achievement_dates(config, steam_games, before, saved):
+    """Best effort after C has been confirmed. Never write based on a stored plan or retry a PATCH."""
+    filled = failed = 0
+    # Space pairs, keeping the time between the last empty check and its PATCH as short as possible.
+    limiter = RequestRateLimiter(0.7)
+    for game in steam_games:
+        info = game.achievement_info
+        if not info or not info.full_date or not 0 < info.total_achievement == info.achieved_achievement:
+            continue
+        old = before.get(game.app_id)
+        current = saved.get(game.app_id)
+        if (not current or not current.empty_full_date_id or type(game.app_id) is not int or game.app_id <= 0
+                or (old and (old.page_id != current.page_id or old.empty_full_date_id != current.empty_full_date_id
+                             or (old.total_achievement or 0) > info.total_achievement))):
+            continue
+        url = "https://api.notion.com/v1/pages/" + current.page_id
+        try:
+            limiter.wait()
+            # A may have changed since GAME_READBACK. Require the same page, source, game and empty property.
+            check = send_http_request("GET", url, headers=notion_headers(config), single_attempt=True)
+            if not check.ok:
+                failed += 1
+                if check.status_code in (None, 401, 429, 529):
+                    break
+                continue
+            page = check.data
+            props = page["properties"]
+            source = page["parent"]["data_source_id"]
+            if (page.get("id") != current.page_id or page.get("archived") or page.get("in_trash")
+                    or page["parent"].get("type", "data_source_id") != "data_source_id"
+                    or source.replace("-", "").lower() != config.notion_game_data_source_id.replace("-", "").lower()
+                    or props["AppID"].get("type", "number") != "number"
+                    or get_notion_number(props, "AppID") != game.app_id
+                    or get_notion_number(props, "TotalAchievement") != info.total_achievement
+                    or get_notion_number(props, "AchievedAchievement") != info.total_achievement
+                    or empty_full_date_id(props) != current.empty_full_date_id):
+                continue
+            body = {"properties": {notion_tools.FULL_ACHIEVEMENT_DATE: build_date_property(info.full_date)}}
+            result = send_http_request("PATCH", url, headers=notion_headers(config), json_body=body, single_attempt=True)
+            if result.ok and result.data.get("id") == current.page_id:
+                filled += 1
+            else:
+                failed += 1
+                if result.status_code in (None, 401, 429, 529):
+                    break
+        except RateLimited:
+            failed += 1
+            break
+        except Exception as error:
+            # Only this post-commit request pair is optional. Never log response text or identifiers.
+            log_info(f"Optional date skipped ({type(error).__name__}).")
+            failed += 1
+    if filled or failed:
+        log_info(f"Optional achievement dates: filled={filled} unconfirmed={failed}. No immediate retry.")
+
+
+def finish_plan(config, plan, page_id, progress, games, previous, *, resuming=False, steam_games=()):
     try:
         if resuming:
             # Check every frozen identity before replaying even the first change.
@@ -2885,6 +2995,8 @@ def finish_plan(config, plan, page_id, progress, games, previous, *, resuming=Fa
     stats = SyncStats(**plan["stats"])
     stats.error_count = errors
     print_summary(stats)
+    if not resuming and plan["mode"] in (SYNC_MODE_INITIAL, SYNC_MODE_DAILY):
+        fill_achievement_dates(config, steam_games, games, saved_games)
     return state
 
 
@@ -2965,7 +3077,7 @@ def run_sync():
     page_id, progress = None, None
     if plan["mode"] != SYNC_MODE_SAME_DAY_REPEAT or "progress" in plan:
         page_id, progress = save_plan(config, plan)
-    finish_plan(config, plan, page_id, progress, games, previous)
+    finish_plan(config, plan, page_id, progress, games, previous, steam_games=steam_games)
 
 
 if __name__ == "__main__":
